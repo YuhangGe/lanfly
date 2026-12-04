@@ -2,12 +2,10 @@
 
 ## 0.3.5 — 2026-12-04
 
-- The local desktop WebUI now opens the system file picker and supports selecting multiple files. The local service streams files from disk to another computer or phone, skipping the upload from the browser to the local service. Phones can download while the invitation is valid, even after the sender closes the page.
-- Completed file messages show “Saved” and include buttons to open the file or reveal it in its folder. Received images appear as thumbnails. Click a thumbnail to view the full-size image, or use the copy button to copy it to the clipboard.
-- Rename your own device from the top bar or a peer from its device details. The renamed device saves its name in its own `data.json` and shares the change with peers in the room. Passing `--name` at startup overrides the saved name. Otherwise, the device uses its saved name, falling back to the system hostname on first use.
-- Remote desktop now uses an icon-based zoom menu in both windowed and fullscreen modes. Move the pointer to the upper-right corner in fullscreen to reveal the toolbar. The zoom menu floats beside the controls. A pulsing dot indicates an active session on the controller, and the controlled device retains its end-session button.
-- The server migrated from RPC to Fastify HTTP routes. SSE and WebSocket still deliver real-time updates, and both computer-to-computer and computer-to-phone file transfers stream end to end. Native WebRTC dependencies were updated to 0.21.2.
-- Set a password for the cross-machine development tool on first use with `pnpm remote-test serve <password>`. Later starts reuse it. The controller passes the password as a command-line argument, can connect from a changing IP address, and can stop the receiver with `pnpm remote-test stop <password>`.
+- Send multiple files at once with the desktop file picker. When sending to a phone, you can close the sender’s page and the phone can still download until the invitation expires.
+- Open a received file or its folder directly from the chat. Click a received image to view it full size, or copy it with one click.
+- Rename your device or another device in the room. Everyone in the room sees the new name, and it persists after restart.
+- In fullscreen remote desktop, move the pointer to the upper-right corner to show the toolbar. Opening the zoom menu keeps the other controls in place.
 
 ## 0.3.4 — 2026-11-24
 
