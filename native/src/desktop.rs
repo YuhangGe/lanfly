@@ -179,7 +179,7 @@ impl KeyframeFeedback {
     }
 }
 
-impl sansio::Protocol<rtc::interceptor::TaggedPacket, rtc::interceptor::TaggedPacket, ()>
+impl rtc::sansio::Protocol<rtc::interceptor::TaggedPacket, rtc::interceptor::TaggedPacket, ()>
     for KeyframeFeedback
 {
     type Rout = rtc::interceptor::TaggedPacket;
