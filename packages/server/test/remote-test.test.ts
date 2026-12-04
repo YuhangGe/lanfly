@@ -6,16 +6,27 @@ import path from 'node:path';
 
 import { createRemoteTestServer } from '../../../script/remote-test';
 
-const cliHeaders = { 'x-lanfly-remote-test': '1', 'content-type': 'application/json' };
+const testPassword = 'test:密码 example';
+const auth = (password: string) => 'Basic ' + Buffer.from('lanfly:' + password).toString('base64');
+const cliHeaders = {
+  authorization: auth(testPassword),
+  'x-lanfly-remote-test': '1',
+  'content-type': 'application/json',
+};
 const cleanup: Array<() => Promise<void>> = [];
 afterEach(async () => {
   for (const close of cleanup.splice(0).reverse()) await close();
 });
 
-async function receiver(controller = '127.0.0.1') {
+async function receiver() {
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'lanfly-remote-test-')));
   cleanup.push(() => rm(root, { recursive: true, force: true }));
-  const service = await createRemoteTestServer({ root, controller, host: '127.0.0.1', port: 0 });
+  const service = await createRemoteTestServer({
+    root,
+    password: testPassword,
+    host: '127.0.0.1',
+    port: 0,
+  });
   cleanup.push(() => service.close());
   const address = service.server.address();
   if (!address || typeof address === 'string') throw new Error('No receiver port');
@@ -65,7 +76,7 @@ function file(relative: string, content: string) {
 }
 
 describe('development remote test receiver', () => {
-  it('accepts the configured controller and rejects other addresses and browser requests', async () => {
+  it('requires the password across all endpoints and rejects browser requests', async () => {
     const r = await receiver();
     expect((await r.request('/health')).status).toBe(200);
     expect((await r.request('/jobs', {}, {})).status).toBe(403);
@@ -73,17 +84,41 @@ describe('development remote test receiver', () => {
       (await r.request('/stop', {}, { ...cliHeaders, origin: 'http://example.com' })).status,
     ).toBe(403);
     expect((await r.request('/jobs', { source: '', timeoutMs: 0 })).status).toBe(400);
-    const other = await receiver('192.0.2.10');
-    for (const endpoint of ['/health', '/jobs', '/files', '/stop']) {
-      expect(
-        (
-          await other.request(endpoint, endpoint === '/health' ? undefined : {}, {
-            ...cliHeaders,
-            'x-forwarded-for': '192.0.2.10',
-          })
-        ).status,
-      ).toBe(403);
+    for (const endpoint of ['/health', '/jobs', '/files', '/stop', '/jobs/missing/artifacts/log']) {
+      for (const authorization of ['', auth('incorrect')]) {
+        expect(
+          (
+            await r.request(endpoint, endpoint === '/health' ? undefined : {}, {
+              ...cliHeaders,
+              authorization,
+            })
+          ).status,
+        ).toBe(401);
+      }
     }
+  });
+
+  it('requires an explicit first password, persists a verifier and accepts a replacement', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'lanfly-password-'));
+    cleanup.push(() => rm(root, { recursive: true, force: true }));
+    const options = { root, host: '127.0.0.1', port: 0 };
+    await expect(createRemoteTestServer(options)).rejects.toThrow('首次启动请指定密码');
+    await expect(createRemoteTestServer({ ...options, password: '' })).rejects.toThrow('empty');
+    await (await createRemoteTestServer({ ...options, password: testPassword })).close();
+    const file = path.join(root, '.tmp/remote-test/password.scrypt');
+    expect(await readFile(file, 'utf8')).not.toContain(testPassword);
+    const replacement = 'updated test password';
+    await (await createRemoteTestServer({ ...options, password: replacement })).close();
+    const service = await createRemoteTestServer(options);
+    cleanup.push(() => service.close());
+    const address = service.server.address();
+    if (!address || typeof address === 'string') throw new Error('No receiver port');
+    const health = (password: string) =>
+      fetch(`http://127.0.0.1:${address.port}/health`, {
+        headers: { ...cliHeaders, authorization: auth(password) },
+      });
+    expect((await health(testPassword)).status).toBe(401);
+    expect((await health(replacement)).status).toBe(200);
   });
 
   it('stops the receiver, cancels its running job and saves the result', async () => {
@@ -186,7 +221,6 @@ describe('development remote test receiver', () => {
     await r.done(id);
     const restarted = await createRemoteTestServer({
       root: r.root,
-      controller: '127.0.0.1',
       host: '127.0.0.1',
       port: 0,
     });

@@ -1,11 +1,11 @@
 import { spawn, type ChildProcess } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
-import { lstat, mkdir, readFile, readdir, rename, writeFile } from 'node:fs/promises';
+import { createHash, randomBytes, randomUUID, scrypt, timingSafeEqual } from 'node:crypto';
+import { lstat, mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
-import { BlockList, isIP } from 'node:net';
 import { networkInterfaces } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const MAX_BODY = 20 * 1024 * 1024;
@@ -139,22 +139,39 @@ function jobInput(value: Record<string, unknown>): JobInput {
   };
 }
 
+const deriveKey = promisify(scrypt);
+
+async function receiverCredential(file: string, password?: string) {
+  if (password !== undefined) {
+    if (!password.trim()) throw new Error('Password must not be empty');
+    const salt = randomBytes(16);
+    const digest = (await deriveKey(password, salt, 32)) as Buffer;
+    return { salt, digest };
+  }
+  const stored = await readFile(file, 'utf8').catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== 'ENOENT') throw error;
+    throw new Error('首次启动请指定密码：pnpm remote-test serve <密码>');
+  });
+  const match = /^([0-9a-f]{32}):([0-9a-f]{64})$/.exec(stored);
+  if (!match) throw new Error('Invalid stored remote-test password verifier');
+  return { salt: Buffer.from(match[1], 'hex'), digest: Buffer.from(match[2], 'hex') };
+}
+
 /** Development-only remote execution. Kept outside the application's HTTP server. */
 export async function createRemoteTestServer(options: {
   root: string;
-  controller: string;
+  password?: string;
   host?: string;
   port?: number;
   log?: (message: string) => void;
 }) {
   const root = path.resolve(options.root);
-  const family = isIP(options.controller);
-  if (!family || ['::', '0.0.0.0'].includes(options.controller))
-    throw new Error('Expected a single controller IP address');
-  const controllers = new BlockList();
-  controllers.addAddress(options.controller, family === 6 ? 'ipv6' : 'ipv4');
   const directory = path.join(root, '.tmp/remote-test');
   await mkdir(directory, { recursive: true });
+  const passwordFile = path.join(directory, 'password.scrypt');
+  const credential = await receiverCredential(passwordFile, options.password);
+  let ready = false;
+  let pendingChecks = 0;
   const jobs = new Map<string, Job>();
   let active: { job: Job; child?: ChildProcess; stop: () => void } | undefined;
   let syncing = false;
@@ -250,9 +267,6 @@ export async function createRemoteTestServer(options: {
 
   const server = http.createServer((request, response) => {
     void (async () => {
-      const address = request.socket.remoteAddress;
-      if (!address || !controllers.check(address, isIP(address) === 6 ? 'ipv6' : 'ipv4'))
-        throw new HttpError(403, 'Unknown controller address');
       // The CLI uses the numeric address advertised by serve. A browser-controlled DNS name
       // must never become a same-origin endpoint on the controller through DNS rebinding.
       const host = request.headers.host ?? '';
@@ -264,6 +278,21 @@ export async function createRemoteTestServer(options: {
         request.headers['sec-fetch-site'] !== undefined
       )
         throw new HttpError(403, 'Expected a remote-test CLI request');
+      if (!ready) throw new HttpError(503, 'Receiver is starting');
+      const authorization = request.headers.authorization ?? '';
+      const basic = /^Basic ([A-Za-z0-9+/]+=*)$/i.exec(authorization);
+      const login = basic ? Buffer.from(basic[1], 'base64').toString('utf8') : '';
+      if (!login.startsWith('lanfly:') || login.length === 7)
+        throw new HttpError(401, 'Password required');
+      if (pendingChecks >= 4) throw new HttpError(429, 'Too many concurrent password checks');
+      pendingChecks++;
+      try {
+        const key = (await deriveKey(login.slice(7), credential.salt, 32)) as Buffer;
+        if (!timingSafeEqual(key, credential.digest))
+          throw new HttpError(401, 'Incorrect password');
+      } finally {
+        pendingChecks--;
+      }
       if (closing) throw new HttpError(503, 'Receiver is stopping');
       const pathname = new URL(request.url ?? '/', 'http://localhost').pathname;
       if (request.method === 'GET' && pathname === '/health') {
@@ -418,6 +447,23 @@ export async function createRemoteTestServer(options: {
     server.once('error', reject);
     server.listen(options.port ?? 8098, options.host ?? '0.0.0.0', resolve);
   });
+  if (options.password !== undefined) {
+    const temporary = path.join(directory, `password-${randomUUID()}.tmp`);
+    try {
+      await writeFile(
+        temporary,
+        credential.salt.toString('hex') + ':' + credential.digest.toString('hex'),
+        { flag: 'wx', mode: 0o600 },
+      );
+      await rename(temporary, passwordFile);
+    } catch (error) {
+      await close();
+      throw error;
+    } finally {
+      await rm(temporary, { force: true });
+    }
+  }
+  ready = true;
   function close(): Promise<void> {
     if (closing) return closing;
     if (active) {
@@ -432,13 +478,15 @@ export async function createRemoteTestServer(options: {
   return { server, close };
 }
 
-async function remote(endpoint: string, value?: unknown): Promise<Response> {
+async function remote(password: string, endpoint: string, value?: unknown): Promise<Response> {
   const url = process.env.LANFLY_REMOTE_URL;
   if (!url) throw new Error('Set LANFLY_REMOTE_URL from the receiver output');
   const response = await fetch(new URL(endpoint, url), {
+    redirect: 'error',
     method: value === undefined ? 'GET' : 'POST',
     headers: {
       'x-lanfly-remote-test': '1',
+      authorization: 'Basic ' + Buffer.from('lanfly:' + password).toString('base64'),
       ...(value === undefined ? {} : { 'content-type': 'application/json' }),
     },
     body: value === undefined ? undefined : JSON.stringify(value),
@@ -448,14 +496,17 @@ async function remote(endpoint: string, value?: unknown): Promise<Response> {
   return response;
 }
 
-async function download(job: Job): Promise<void> {
+async function download(password: string, job: Job): Promise<void> {
   const folder = path.join(ROOT, '.tmp/remote-test/downloads', job.id);
   await mkdir(folder, { recursive: true });
   await writeFile(path.join(folder, 'result.json'), JSON.stringify(job, null, 2));
   await mkdir(path.join(folder, 'artifacts'), { recursive: true });
   for (const name of job.artifacts) {
     if (!name || name !== path.basename(name)) continue;
-    const response = await remote(`/jobs/${job.id}/artifacts/${encodeURIComponent(name)}`);
+    const response = await remote(
+      password,
+      `/jobs/${job.id}/artifacts/${encodeURIComponent(name)}`,
+    );
     await writeFile(
       path.join(folder, 'artifacts', name),
       Buffer.from(await response.arrayBuffer()),
@@ -467,32 +518,15 @@ async function download(job: Job): Promise<void> {
 async function main(): Promise<void> {
   const [command, ...args] = process.argv.slice(2);
   if (command === 'serve') {
-    if (args.length > 1) throw new Error('Usage: pnpm remote-test serve [CONTROLLER_IP]');
-    const controllerFile = path.join(ROOT, '.tmp/remote-test/controller-ip');
-    const controller =
-      args[0] ??
-      (
-        await readFile(controllerFile, 'utf8').catch((error: NodeJS.ErrnoException) => {
-          if (error.code !== 'ENOENT') throw error;
-          throw new Error('首次启动请指定主控 IP：pnpm remote-test serve <主控IP>');
-        })
-      ).trim();
+    if (args.length > 1) throw new Error('Usage: pnpm remote-test serve [PASSWORD]');
     const port = Number(process.env.LANFLY_REMOTE_PORT ?? '8098');
     const receiver = await createRemoteTestServer({
       root: ROOT,
-      controller,
+      password: args[0],
       port,
       host: process.env.LANFLY_REMOTE_HOST,
       log: console.log,
     });
-    if (args[0]) {
-      try {
-        await writeFile(controllerFile, controller + '\n', { mode: 0o600 });
-      } catch (error) {
-        await receiver.close();
-        throw error;
-      }
-    }
     const addresses = Object.values(networkInterfaces())
       .flat()
       .filter((address) => address?.family === 'IPv4' && !address.internal)
@@ -501,9 +535,7 @@ async function main(): Promise<void> {
     const host = bound && typeof bound !== 'string' ? bound.address : undefined;
     const advertised = host && !['0.0.0.0', '::'].includes(host) ? [host] : addresses;
     const actualPort = bound && typeof bound !== 'string' ? bound.port : port;
-    console.log(
-      `调试接收端已启动：${ROOT}\n主控 IP：${controller}；结束时运行 pnpm remote-test stop 或按 Ctrl+C。`,
-    );
+    console.log(`调试接收端已启动：${ROOT}\n结束时运行 pnpm remote-test stop <密码> 或按 Ctrl+C。`);
     for (const address of advertised.length ? advertised : ['127.0.0.1']) {
       console.log(
         `LANFLY_REMOTE_URL=http://${address.includes(':') ? `[${address}]` : address}:${actualPort}`,
@@ -519,15 +551,23 @@ async function main(): Promise<void> {
     process.on('SIGTERM', stop);
     return;
   }
-  if (command === 'stop') {
-    await remote('/stop', {});
+  const usage =
+    'Usage: pnpm remote-test serve [PASSWORD] | status PASSWORD [JOB] | push PASSWORD FILE... | run PASSWORD SCRIPT [ARGS...] | cancel PASSWORD JOB | get PASSWORD JOB | stop PASSWORD';
+  if (!command || command === '--help' || command === '-h') {
+    console.log(usage);
+    return;
+  }
+  const password = args.shift();
+  if (!password?.trim()) throw new Error('Missing password. ' + usage);
+  if (command === 'stop' && !args.length) {
+    await remote(password, '/stop', {});
     console.log('接收端正在退出');
     return;
   }
   if (command === 'status') {
     console.log(
       JSON.stringify(
-        await (await remote(args[0] ? `/jobs/${args[0]}` : '/health')).json(),
+        await (await remote(password, args[0] ? `/jobs/${args[0]}` : '/health')).json(),
         null,
         2,
       ),
@@ -535,11 +575,11 @@ async function main(): Promise<void> {
     return;
   }
   if (command === 'cancel' && args[0]) {
-    console.log(await (await remote(`/jobs/${args[0]}/cancel`, {})).text());
+    console.log(await (await remote(password, `/jobs/${args[0]}/cancel`, {})).text());
     return;
   }
   if (command === 'get' && args[0]) {
-    await download((await (await remote(`/jobs/${args[0]}`)).json()) as Job);
+    await download(password, (await (await remote(password, `/jobs/${args[0]}`)).json()) as Job);
     return;
   }
   if (command === 'push' && args.length) {
@@ -550,14 +590,16 @@ async function main(): Promise<void> {
         return { path: relative, base64: data.toString('base64'), sha256: hash(data) };
       }),
     );
-    console.log(JSON.stringify(await (await remote('/files', { files })).json(), null, 2));
+    console.log(
+      JSON.stringify(await (await remote(password, '/files', { files })).json(), null, 2),
+    );
     return;
   }
   if (command === 'run' && args[0]) {
     const [file, ...scriptArgs] = args;
     const extension = path.extname(file);
     const submitted = (await (
-      await remote('/jobs', {
+      await remote(password, '/jobs', {
         source: await readFile(path.resolve(ROOT, file), 'utf8'),
         runtime: extension === '.sh' ? 'sh' : extension === '.mjs' ? 'node' : 'bun',
         args: scriptArgs,
@@ -567,7 +609,7 @@ async function main(): Promise<void> {
     console.log(`远端任务：${submitted.id}`);
     let previous = { stdout: '', stderr: '' };
     for (;;) {
-      const job = (await (await remote(`/jobs/${submitted.id}`)).json()) as Job;
+      const job = (await (await remote(password, `/jobs/${submitted.id}`)).json()) as Job;
       for (const key of ['stdout', 'stderr'] as const) {
         const added = job[key].startsWith(previous[key])
           ? job[key].slice(previous[key].length)
@@ -576,7 +618,7 @@ async function main(): Promise<void> {
       }
       previous = { stdout: job.stdout, stderr: job.stderr };
       if (job.state === 'done') {
-        await download(job);
+        await download(password, job);
         if (job.exitCode !== 0 || job.timedOut || job.cancelled) {
           throw new Error(
             `Job failed: exit=${job.exitCode} signal=${job.signal} timeout=${job.timedOut} cancelled=${job.cancelled}`,
@@ -587,9 +629,7 @@ async function main(): Promise<void> {
       await new Promise((resolve) => setTimeout(resolve, 400));
     }
   }
-  console.log(
-    'Usage: pnpm remote-test serve [CONTROLLER_IP] | stop | status [JOB] | push FILE... | run SCRIPT [ARGS...] | cancel JOB | get JOB',
-  );
+  throw new Error(usage);
 }
 
 if (import.meta.main) {

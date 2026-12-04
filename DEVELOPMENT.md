@@ -90,7 +90,7 @@ TIS 操作统一在 macOS 主线程执行。该线程需要显式处理 CFRunLoo
 ```sh
 ./node_modules/.bin/bun script/test-input-source-guard.ts --both-directions
 # 也可经已连接的接收端执行：
-LANFLY_REMOTE_TIMEOUT_MS=600000 pnpm remote-test run script/test-input-source-guard.ts --both-directions
+LANFLY_REMOTE_TIMEOUT_MS=600000 pnpm remote-test run "$PASSWORD" script/test-input-source-guard.ts --both-directions
 ```
 
 脚本编译使用正式输入源实现的 Rust fixture，通过另一个进程确认外部切换确实发生，再释放 fixture 执行恢复，最后独立查询结果。它不捕获键盘/鼠标，不能替代物理 Caps 的两机验收；产物默认在 `.tmp/input-source-guard`，远程执行时归入对应任务的产物目录。
@@ -203,40 +203,40 @@ pnpm test          # 单元 + 双实例集成测试
 
 ## 两台 Mac 的远程调试
 
-`script/remote-test.ts` 是独立于产品服务的开发工具。接收端只需持续运行一次，控制端可反复发送新脚本、更新指定源码文件，并取回日志和截图。接收端按 TCP 连接的来源 IP 识别主控，其脚本以接收端当前用户的权限执行。此模式面向主控 IP 稳定的可信局域网。
+`script/remote-test.ts` 是独立于产品服务的开发工具。接收端只需持续运行一次，控制端可反复发送新脚本、更新指定源码文件，并取回日志和截图。接收端用密码验证每次请求，主控可以更换 IP。脚本以接收端当前用户的权限执行。HTTP 直连使用 Basic 认证，适用于可信局域网。
 
 接收端同步源码、安装依赖后，在已经授予辅助功能、输入监控及屏幕录制权限的终端中启动：
 
 ```sh
-# 首次启动时填主控的局域网 IP
-pnpm remote-test serve 192.168.1.10
+# 首次启动时指定自己选定的密码
+pnpm remote-test serve '你的密码'
 
-# 以后沿用已保存的主控地址
+# 以后沿用已设置的密码
 pnpm remote-test serve
 ```
 
-主控地址保存在接收端的 `.tmp/remote-test/controller-ip`。主控更换 IP 时，用新地址重新启动即可。接收端默认监听 8098 端口，可通过 `LANFLY_REMOTE_PORT` 和 `LANFLY_REMOTE_HOST` 修改端口和监听地址。
+首次省略密码会报错。接收端将加盐的 scrypt 校验值写入 `.tmp/remote-test/password.scrypt`。再次带密码启动即可更换密码。接收端默认监听 8098 端口，可通过 `LANFLY_REMOTE_PORT` 和 `LANFLY_REMOTE_HOST` 修改端口和监听地址。
 
-控制端使用接收端终端输出的 URL。
+控制端设置接收端输出的 URL，将同一密码作为子命令的第一个参数传入。命令不会提示输入。以下示例中的 `$PASSWORD` 由调用方设置。
 
 ```sh
 export LANFLY_REMOTE_URL=http://192.168.1.20:8098
 
-pnpm remote-test status
-pnpm remote-test run script/remote-input-probe.ts
-pnpm remote-test run script/remote-input-probe.ts --screenshot
+pnpm remote-test status "$PASSWORD"
+pnpm remote-test run "$PASSWORD" script/remote-input-probe.ts
+pnpm remote-test run "$PASSWORD" script/remote-input-probe.ts --screenshot
 
 # 只同步列出的源码，不执行 git pull、不覆盖整份工作区。
-pnpm remote-test push native/src/macos_input_source.rs native/src/input_source_bridge.m
+pnpm remote-test push "$PASSWORD" native/src/macos_input_source.rs native/src/input_source_bridge.m
 
 # 本地脚本会以文件内容发送，接收端无需事先拥有同名文件。
 # 重建等较长的任务可提高超时上限（最高 600000ms）。
-LANFLY_REMOTE_TIMEOUT_MS=600000 pnpm remote-test run .tmp/remote-rebuild.sh
-pnpm remote-test cancel 任务ID
-pnpm remote-test get 任务ID
+LANFLY_REMOTE_TIMEOUT_MS=600000 pnpm remote-test run "$PASSWORD" .tmp/remote-rebuild.sh
+pnpm remote-test cancel "$PASSWORD" 任务ID
+pnpm remote-test get "$PASSWORD" 任务ID
 
 # 退出测试接收端，同时取消它当前的任务
-pnpm remote-test stop
+pnpm remote-test stop "$PASSWORD"
 ```
 
 `remote-input-probe.ts` 是第一份可随时更新的任务脚本，默认只读：记录原生模块权限、输入源、系统与代码版本；`--screenshot` 额外采集屏幕。它不自动启动 lanfly，不注入按键或切换输入法。后续的构建、启动、按键、鼠标测试可写进新的任务脚本再发送。
