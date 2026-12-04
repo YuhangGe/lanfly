@@ -341,9 +341,12 @@ export class Application {
     return { path: this.identity.downloadsDir };
   }
 
-  handlePeerHello(info: PeerInfo, host: string): PeerInfo {
+  handlePeerHello(info: PeerInfo, host: string, manual: boolean): PeerInfo {
     this.#ensureCompatible(info);
-    if (info.id !== this.identity.id) this.peers.addManual(info, host);
+    if (info.id !== this.identity.id) {
+      if (manual) this.peers.addManual(info, host);
+      else this.peers.addFromAnnouncement(info, host);
+    }
     return this.identity.info;
   }
 

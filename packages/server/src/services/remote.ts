@@ -67,6 +67,10 @@ export class RemoteClient {
   }
 
   async rename(target: PeerTarget & { id: string }, name: string): Promise<PeerInfo> {
+    // Discovery can be one-sided until the next multicast announcement.
+    const owner = await this.hello(target, { manual: false });
+    if (owner.id !== target.id || owner.roomId !== this.identity.roomId)
+      throwActionError(ErrorCodes.PEER_PROTOCOL);
     const info = parsePeerInfo(
       await this.#requestJson(
         target,
@@ -80,9 +84,10 @@ export class RemoteClient {
     return info;
   }
 
-  async hello(target: PeerTarget): Promise<PeerInfo> {
+  async hello(target: PeerTarget, { manual = true } = {}): Promise<PeerInfo> {
     const data = await this.#requestJson(target, 'POST', PEER_HELLO_PATH, {
       from: this.identity.info,
+      manual,
     });
     if (typeof data !== 'object' || data === null || !('info' in data)) {
       throwActionError(ErrorCodes.PEER_PROTOCOL);

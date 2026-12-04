@@ -42,8 +42,8 @@ export function peerRoutes(server: FastifyInstance, app: Application) {
   );
   server.get(PEER_INFO_PATH, async () => app.identity.info);
   server.post(PEER_HELLO_PATH, async (req) => {
-    app.handlePeerHello(helloRequestSchema.parse(req.body).from, clientAddress(req.raw));
-    return { info: app.identity.info };
+    const { from, manual } = helloRequestSchema.parse(req.body);
+    return { info: app.handlePeerHello(from, clientAddress(req.raw), manual) };
   });
   server.post(PEER_MESSAGES_PATH, async (req) => {
     app.handlePeerMessage(peerMessageSchema.parse(req.body), clientAddress(req.raw));

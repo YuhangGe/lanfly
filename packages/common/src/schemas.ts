@@ -78,6 +78,7 @@ export const transferOfferSchema = z.object({
 
 export const helloRequestSchema = z.object({
   from: peerInfoSchema,
+  manual: z.boolean().default(true),
 });
 
 export type SendMessageInput = z.input<typeof sendMessageInput>;

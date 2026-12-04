@@ -267,7 +267,12 @@ describe('双实例集成', () => {
         ),
       );
     }
+    // A has discovered B, but B has not received A's announcement yet.
+    const controllerId = (await state(a)).self.id;
+    await request(b, 'DELETE', `/peers/${controllerId}`);
+    expect((await state(b)).peers.some((p) => p.id === controllerId)).toBe(false);
     expect((await rename(a, 'Studio')).error).toBeUndefined();
+    expect((await state(b)).peers.find((p) => p.id === controllerId)?.manual).toBe(false);
     await verifyName('Studio');
     expect((await state(a)).self.name).toBe('Alpha');
     expect((await rename(b, 'Office Mac')).error).toBeUndefined();
