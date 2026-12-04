@@ -27,8 +27,6 @@ jobs:
           node-version: '26'
           registry-url: 'https://registry.npmjs.org'
       - uses: pnpm/action-setup@v4
-        with:
-          version: '12.18.0'
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
       - name: Lint and type-check
@@ -99,8 +97,6 @@ jobs:
           node-version: '26'
           registry-url: 'https://registry.npmjs.org'
       - uses: pnpm/action-setup@v4
-        with:
-          version: '12.18.0'
       - name: Install build dependencies
         # bun ships a native binary via postinstall; do not skip install scripts here.
         run: pnpm install --frozen-lockfile
