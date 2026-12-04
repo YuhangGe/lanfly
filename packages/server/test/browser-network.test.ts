@@ -1,6 +1,6 @@
 import type { AppState, FileUploadRequest, SendFileResult } from '@lanfly/common';
 
-import { afterEach, describe, expect, it } from 'bun:test';
+import { afterEach, describe, expect, it, spyOn } from 'bun:test';
 import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { createServer, request as httpRequest } from 'node:http';
 import os from 'node:os';
@@ -11,6 +11,7 @@ import { createServerConfig } from '../src/config';
 import { randomToken } from '../src/core/security';
 import { BROWSER_OFFER_TTL } from '../src/services/browser-network';
 import { temporaryPath } from '../src/services/downloads';
+import * as nativeFiles from '../src/services/native-files';
 
 type Device = { app: Application; id: string; cookie?: string; name: string };
 const apps: Application[] = [];
@@ -198,6 +199,59 @@ describe('browser devices and one-hop routing', () => {
     const again = await join(a.app, 'a1 renamed', a1.cookie!.split('=')[1].split('.')[0]);
     expect(again.id).toBe(a1.id);
     expect(a.app.network.browsers.size).toBe(2);
+  });
+
+  it('streams native picker selections to PCs and both browser gateways without a sending page', async () => {
+    const a = await host('Source');
+    const b = await host('Destination');
+    await connect(a, b);
+    const mobile = [await join(a.app, 'Local phone'), await join(b.app, 'Remote phone')];
+    await sync();
+    const file = path.join(roots[0], 'picked.bin');
+    const empty = path.join(roots[0], 'empty');
+    const content = Buffer.alloc(512 * 1024, 0xa5);
+    await writeFile(file, content);
+    await writeFile(empty, '');
+    const picker = spyOn(nativeFiles, 'chooseNativeFiles').mockResolvedValue([file, empty]);
+    try {
+      for (const target of [b, ...mobile]) {
+        expect(await api(a, 'POST', '/transfers/pick', { peerId: target.id })).toEqual({
+          failed: [],
+        });
+        const transfers = (await state(target)).transfers.filter(
+          (t) => t.direction === 'in' && t.peerId === a.id,
+        );
+        expect(transfers).toHaveLength(2);
+        for (const transfer of transfers) {
+          const expected = transfer.file.size ? content : Buffer.alloc(0);
+          if (target.cookie) {
+            for (let attempt = 0; attempt < 2; attempt++) {
+              const r = await fetch(base(target.app) + transfer.downloadUrl, {
+                headers: { cookie: target.cookie },
+              });
+              expect(r.status).toBe(200);
+              expect(Buffer.from(await r.arrayBuffer()).equals(expected)).toBe(true);
+            }
+          } else {
+            expect(
+              (
+                await readFile(path.join(target.app.identity.downloadsDir, transfer.savedName!))
+              ).equals(expected),
+            ).toBe(true);
+          }
+        }
+      }
+      await writeFile(file, 'replaced');
+      const transfer = (await state(mobile[1])).transfers.find((t) => t.file.size)!;
+      const changed = await fetch(base(b.app) + transfer.downloadUrl, {
+        headers: { cookie: mobile[1].cookie! },
+      });
+      expect(changed.ok).toBe(false);
+      picker.mockResolvedValue([]);
+      expect(await api(a, 'POST', '/transfers/pick', { peerId: b.id })).toEqual({ failed: [] });
+    } finally {
+      picker.mockRestore();
+    }
   });
 
   it('streams files in all directions; browser recipients request fresh uploads without relay files', async () => {

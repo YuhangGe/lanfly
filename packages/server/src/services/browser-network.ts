@@ -14,11 +14,12 @@ import { createHmac, randomUUID } from 'node:crypto';
 import { createWriteStream } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import path from 'node:path';
-import { Transform } from 'node:stream';
+import { type Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { z } from 'zod';
 
 import type { Application } from '../app';
+import type { SelectedFile } from './native-files';
 
 import { throwActionError } from '../core/errors';
 import { clientAddress, HttpError, sendJson } from '../core/http';
@@ -65,6 +66,8 @@ type IncomingFile = {
   canceled?: boolean;
 };
 type OutgoingFile = {
+  source?: SelectedFile;
+  ready?: Promise<void>;
   owner: string;
   gateway: string;
   token: string;
@@ -482,7 +485,12 @@ export class BrowserNetwork {
     return { token };
   }
 
-  async sendFile(owner: string, peerId: string, file: FileMeta): Promise<SendFileResult> {
+  async sendFile(
+    owner: string,
+    peerId: string,
+    file: FileMeta,
+    source?: SelectedFile,
+  ): Promise<SendFileResult> {
     const inbox = this.#inbox(owner);
     const transfer = inbox.transfers.createOutgoing(peerId, file);
     inbox.messages.addOutgoingFile(peerId, file, transfer.id);
@@ -490,6 +498,7 @@ export class BrowserNetwork {
       const gateway = this.#gateway(peerId);
       const deferred = this.peers().some((p) => p.id === peerId && p.kind === 'browser');
       const route: OutgoingFile = {
+        source,
         owner,
         gateway,
         token: '',
@@ -498,16 +507,16 @@ export class BrowserNetwork {
       };
       // Register before delivering the offer: the recipient may click immediately.
       this.outgoing.set(transfer.id, route);
-      const result = z.object({ token: z.string() }).parse(
-        await this.#deliver({
-          from: this.app.identity.info,
-          sender: this.#self(owner),
-          to: peerId,
-          id: transfer.id,
-          file,
-        }),
-      );
-      route.token = result.token;
+      route.ready = this.#deliver({
+        from: this.app.identity.info,
+        sender: this.#self(owner),
+        to: peerId,
+        id: transfer.id,
+        file,
+      }).then((value) => {
+        route.token = z.object({ token: z.string() }).parse(value).token;
+      });
+      await route.ready;
       inbox.transfers.update(transfer.id, {
         status: route.sessionId ? 'sending' : 'ready',
         deferred,
@@ -549,11 +558,33 @@ export class BrowserNetwork {
     if (route.canceled || route.expiresAt! <= Date.now()) throw new HttpError(410, 'FILE_EXPIRED');
     if (route.sessionId) throw new HttpError(409, 'TRANSFER_STATE');
     const inbox = this.#inbox(route.owner);
-    if (!inbox.events.connections) throw new HttpError(409, 'FILE_SOURCE_UNAVAILABLE');
+    if (!route.source && !inbox.events.connections)
+      throw new HttpError(409, 'FILE_SOURCE_UNAVAILABLE');
     route.sessionId = sessionId;
     inbox.transfers.update(id, { status: 'sending', error: undefined });
     inbox.transfers.progress(id, 0, true);
     inbox.messages.setFileStatusByTransfer(id, 'sending');
+    if (route.source) {
+      try {
+        await route.ready;
+        const stream = await route.source.read();
+        if (route.canceled || route.sessionId !== sessionId || this.#stopped) {
+          stream.destroy();
+          throw new HttpError(409, 'TRANSFER_STATE');
+        }
+        this.#track(
+          this.#uploadStream(route.owner, id, stream, sessionId).finally(() => stream.destroy()),
+        );
+      } catch (error) {
+        if (route.sessionId === sessionId) {
+          route.sessionId = undefined;
+          inbox.transfers.fail(id, 'FILE_SOURCE_UNAVAILABLE');
+          inbox.messages.setFileStatusByTransfer(id, 'failed', 'FILE_SOURCE_UNAVAILABLE');
+        }
+        throw error;
+      }
+      return;
+    }
     inbox.events.broadcast('file-upload-request', {
       transferId: id,
       sessionId,
@@ -605,11 +636,29 @@ export class BrowserNetwork {
     request: IncomingMessage,
     response: ServerResponse,
   ): Promise<void> {
+    if (this.outgoing.get(id)?.source) throw new HttpError(409, 'TRANSFER_STATE');
+    const sessionId =
+      new URL(request.url ?? '/', 'http://localhost').searchParams.get('session') ?? undefined;
+    const receipt = await this.#uploadStream(
+      owner,
+      id,
+      request,
+      sessionId,
+      request.headers['content-length'],
+    );
+    sendJson(response, 200, receipt);
+  }
+
+  async #uploadStream(
+    owner: string,
+    id: string,
+    request: Readable,
+    sessionId?: string,
+    declared?: string,
+  ) {
     const route = this.outgoing.get(id);
     const inbox = this.#inbox(owner);
     const transfer = inbox.transfers.get(id);
-    const sessionId =
-      new URL(request.url ?? '/', 'http://localhost').searchParams.get('session') ?? undefined;
     if (
       !route ||
       route.owner !== owner ||
@@ -626,15 +675,16 @@ export class BrowserNetwork {
     });
     inbox.transfers.update(id, { status: 'sending', error: undefined });
     try {
-      const declared = request.headers['content-length'];
+      let receipt: { ok: boolean; downloadedAt?: number } = { ok: true };
       if (declared !== undefined && Number(declared) !== transfer.file.size)
         throw new HttpError(400, 'FILE_SIZE_MISMATCH');
       if (route.gateway === this.app.identity.id) {
-        await this.receiveUpload(
+        receipt = await this.#receiveStream(
           id,
           route.token,
           request,
-          response,
+          sessionId,
+          declared,
           (bytes) => inbox.transfers.progress(id, bytes),
           () => inbox.transfers.setCancel(id, () => request.destroy()),
         );
@@ -672,10 +722,10 @@ export class BrowserNetwork {
           .parse(JSON.parse(result.body));
         if (receipt.downloadedAt)
           inbox.transfers.update(id, { downloadedAt: receipt.downloadedAt });
-        sendJson(response, 200, { ok: true });
       }
       inbox.transfers.complete(id);
       inbox.messages.setFileStatusByTransfer(id, 'sent');
+      return receipt;
     } catch (error) {
       if (inbox.transfers.get(id)?.status !== 'canceled') {
         inbox.transfers.fail(id, 'TRANSFER_UPLOAD_FAILED');
@@ -705,17 +755,37 @@ export class BrowserNetwork {
     token: string,
     request: IncomingMessage,
     response: ServerResponse,
+  ): Promise<void> {
+    const sessionId =
+      new URL(request.url ?? '/', 'http://localhost').searchParams.get('session') ?? undefined;
+    const receipt = await this.#receiveStream(
+      id,
+      token,
+      request,
+      sessionId,
+      request.headers['content-length'],
+    );
+    sendJson(response, 200, receipt);
+  }
+
+  async #receiveStream(
+    id: string,
+    token: string,
+    request: Readable,
+    sessionId?: string,
+    declared?: string,
     progress?: (bytes: number) => void,
     onStart?: () => void,
-  ): Promise<void> {
+  ) {
     const incoming = this.incoming.get(id);
     if (!incoming || !safeTokenEquals(token, incoming.token))
       throw new HttpError(403, 'TRANSFER_TOKEN_INVALID');
     const inbox = this.#inbox(incoming.destination);
     const transfer = inbox.transfers.get(id)!;
     if (incoming.canceled || incoming.receiving) throw new HttpError(409, 'TRANSFER_STATE');
+    if (declared !== undefined && Number(declared) !== transfer.file.size)
+      throw new HttpError(400, 'FILE_SIZE_MISMATCH');
     if (incoming.destination !== this.app.identity.id) {
-      const sessionId = new URL(request.url ?? '/', 'http://localhost').searchParams.get('session');
       const active = incoming.active;
       if (!active || active.id !== sessionId) throw new HttpError(409, 'TRANSFER_STATE');
       incoming.receiving = true;
@@ -729,17 +799,13 @@ export class BrowserNetwork {
         inbox.transfers.complete(id);
         inbox.transfers.update(id, { downloadedAt });
         this.#track(this.#notifyReceipt(id, incoming, { downloadedAt }));
-        sendJson(response, 200, { ok: true, downloadedAt });
+        return { ok: true, downloadedAt };
       } finally {
         incoming.receiving = false;
       }
-      return;
     }
     // PC is the final recipient: stream directly into its download directory.
     if (transfer.status !== 'receiving') throw new HttpError(409, 'TRANSFER_STATE');
-    const declared = request.headers['content-length'];
-    if (declared !== undefined && Number(declared) !== transfer.file.size)
-      throw new HttpError(400, 'FILE_SIZE_MISMATCH');
     incoming.receiving = true;
     const temporary = temporaryPath(this.app.identity.downloadsDir, id);
     const stream = createWriteStream(temporary, { flags: 'wx', mode: 0o600 });
@@ -768,7 +834,6 @@ export class BrowserNetwork {
           transfer.file.name,
         );
         inbox.transfers.complete(id, path.basename(finalPath));
-        sendJson(response, 200, { ok: true });
       } catch (error) {
         inbox.transfers.fail(id, 'TRANSFER_UPLOAD_FAILED');
         await rm(temporary, { force: true });
@@ -781,6 +846,7 @@ export class BrowserNetwork {
     this.#pending.add(job);
     try {
       await job;
+      return { ok: true };
     } finally {
       this.#pending.delete(job);
     }
@@ -830,6 +896,7 @@ export class BrowserNetwork {
     for (const [id, route] of this.outgoing) {
       if (!route.expiresAt || route.expiresAt > now || route.sessionId || route.canceled) continue;
       route.canceled = true;
+      delete route.source;
       const inbox = this.#inbox(route.owner);
       inbox.transfers.update(id, { expired: true });
       inbox.events.broadcast('file-offer-ended', { transferId: id });
@@ -873,6 +940,7 @@ export class BrowserNetwork {
       inbox.messages.setFileStatusByTransfer(receipt.id, 'failed', 'TRANSFER_CANCELED');
     if (receipt.expired || receipt.canceled) {
       route.canceled = true;
+      delete route.source;
       inbox.events.broadcast('file-offer-ended', { transferId: receipt.id });
     }
   }
@@ -899,6 +967,7 @@ export class BrowserNetwork {
     const route = this.outgoing.get(id);
     if (route?.owner === owner && route.deferred) {
       route.canceled = true;
+      delete route.source;
       if (route.sessionId) this.cancelFile({ id, sessionId: route.sessionId }, route.gateway);
       inbox.events.broadcast('file-offer-ended', { transferId: id });
       if (route.gateway === this.app.identity.id) this.cancelOffer({ id }, route.gateway);

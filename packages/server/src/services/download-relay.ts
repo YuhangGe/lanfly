@@ -1,7 +1,7 @@
 import type { FileMeta } from '@lanfly/common';
-import type { IncomingMessage, ServerResponse } from 'node:http';
 
-import { Transform } from 'node:stream';
+import { IncomingMessage, type ServerResponse } from 'node:http';
+import { type Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 
 import { HttpError, sendError } from '../core/http';
@@ -14,7 +14,7 @@ export class DownloadRelay {
   #resolve!: () => void;
   #reject!: (error: Error) => void;
   #timer: NodeJS.Timeout;
-  #upload?: IncomingMessage;
+  #upload?: Readable;
   constructor(
     readonly file: FileMeta,
     readonly response: ServerResponse,
@@ -45,17 +45,13 @@ export class DownloadRelay {
     this.onFailure(code);
     this.#reject(new Error(code));
   }
-  async upload(request: IncomingMessage, progress: (bytes: number) => void): Promise<void> {
+  async upload(request: Readable, progress: (bytes: number) => void): Promise<void> {
     if (this.#settled || this.started) throw new HttpError(409, 'TRANSFER_STATE');
-    const declared = request.headers['content-length'];
-    if (declared !== undefined && Number(declared) !== this.file.size) {
-      this.fail('FILE_SIZE_MISMATCH');
-      throw new HttpError(400, 'FILE_SIZE_MISMATCH');
-    }
     this.started = true;
     this.#upload = request;
     clearTimeout(this.#timer);
-    request.setTimeout(60_000, () => this.fail('TRANSFER_UPLOAD_FAILED'));
+    if (request instanceof IncomingMessage)
+      request.setTimeout(60_000, () => this.fail('TRANSFER_UPLOAD_FAILED'));
     this.response.setTimeout(60_000, () => this.fail('TRANSFER_UPLOAD_FAILED'));
     this.response.writeHead(200, {
       'content-type': 'application/octet-stream',

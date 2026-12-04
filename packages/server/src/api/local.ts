@@ -4,6 +4,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import {
   connectPeerInput,
   forgetPeerInput,
+  previewImageType,
   hostNameInput,
   retryMessageInput,
   sendFileInput,
@@ -20,14 +21,31 @@ import {
   desktopBitrateInput,
   desktopKeyboardInput,
 } from '@lanfly/common';
-import { Transform } from 'node:stream';
+import { constants } from 'node:fs';
+import { lstat, open } from 'node:fs/promises';
+import path from 'node:path';
+import { type Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 
 import type { Application } from '../app';
 
 import { ErrorCodes, throwActionError } from '../core/errors';
-import { HttpError, isTrustedLocalRequest, sendError, sendJson, streamUploads } from '../core/http';
+import { HttpError, isTrustedLocalRequest, sendJson, streamUploads } from '../core/http';
 import { logger } from '../logger';
+import { openSavedFile } from '../services/downloads';
+import { chooseNativeFiles, selectedFile } from '../services/native-files';
+
+async function savedFile(app: Application, id: string) {
+  const transfer = app.transfers.get(id);
+  if (transfer?.direction !== 'in' || transfer.status !== 'completed' || !transfer.savedName)
+    throw new HttpError(404, 'TRANSFER_NOT_FOUND');
+  const name = transfer.savedName;
+  if (path.basename(name) !== name) throw new HttpError(404, 'SAVED_FILE_NOT_FOUND');
+  const file = path.join(app.identity.downloadsDir, name);
+  if (!(await lstat(file).catch(() => undefined))?.isFile())
+    throw new HttpError(404, 'SAVED_FILE_NOT_FOUND');
+  return { file, transfer };
+}
 
 export function localRoutes(server: FastifyInstance, app: Application) {
   server.addHook('onRequest', async (request) => {
@@ -55,12 +73,72 @@ export function localRoutes(server: FastifyInstance, app: Application) {
         app.forgetPeer(forgetPeerInput.parse(req.params));
         return reply.code(204).send();
       });
+      let pickerOpen = false;
+      api.post('/transfers/pick', async (req) => {
+        const { peerId } = forgetPeerInput.parse(req.body);
+        if (pickerOpen) throw new HttpError(409, 'FILE_PICKER_BUSY');
+        pickerOpen = true;
+        let files: string[];
+        try {
+          files = await chooseNativeFiles();
+        } finally {
+          pickerOpen = false;
+        }
+        const failed: string[] = [];
+        for (const file of files) {
+          try {
+            const selected = await selectedFile(file);
+            if (app.network.peers().some((p) => p.id === peerId && p.kind === 'browser')) {
+              await app.network.sendFile(app.identity.id, peerId, selected.meta, selected);
+            } else {
+              const stream = await selected.read();
+              try {
+                const { transferId } = await app.sendFile({ peerId, file: selected.meta });
+                await uploadToPeer(app, transferId, stream);
+              } finally {
+                stream.destroy();
+              }
+            }
+          } catch (error) {
+            logger.debug(`发送所选文件失败：${String(error)}`);
+            failed.push(path.basename(file));
+          }
+        }
+        return { failed };
+      });
       api.post('/transfers', async (req) => app.sendFile(sendFileInput.parse(req.body)));
       api.delete(
         '/transfers/:transferId',
         async (req, reply) =>
           app.cancelTransfer(transferIdInput.parse(req.params)) ?? reply.code(204).send(),
       );
+      api.get<{ Params: { id: string } }>('/transfers/:id/image', async (req, reply) => {
+        const { file, transfer } = await savedFile(app, req.params.id);
+        const type = previewImageType(transfer.file);
+        if (!type) throw new HttpError(415, 'UNSUPPORTED_IMAGE');
+        const handle = await open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0)).catch(
+          () => {
+            throw new HttpError(404, 'SAVED_FILE_NOT_FOUND');
+          },
+        );
+        return reply
+          .type(type)
+          .header(
+            'content-security-policy',
+            "sandbox; default-src 'none'; style-src 'unsafe-inline'",
+          )
+          .header('cross-origin-resource-policy', 'same-origin')
+          .send(handle.createReadStream());
+      });
+      for (const action of ['open', 'reveal'] as const) {
+        api.post<{ Params: { id: string } }>(`/transfers/:id/${action}`, async (req, reply) => {
+          const { file } = await savedFile(app, req.params.id);
+          await openSavedFile(file, action === 'reveal').catch(() => {
+            throw new HttpError(500, 'FILE_OPEN_FAILED');
+          });
+          return reply.code(204).send();
+        });
+      }
       api.post('/downloads/open', async () => app.openDownloads());
       api.get('/input/status', async () => app.input.status());
       api.post('/input/refresh', async () => app.input.refresh());
@@ -145,26 +223,32 @@ async function handleLocalUpload(
     return;
   }
 
+  await uploadToPeer(app, transferId, request, request.headers['content-length']);
+  sendJson(response, 200, { ok: true });
+}
+
+async function uploadToPeer(
+  app: Application,
+  transferId: string,
+  request: Readable,
+  contentLength?: string,
+) {
   const transfer = app.transfers.get(transferId);
   if (!transfer || transfer.direction !== 'out') {
-    sendError(response, 404, ErrorCodes.TRANSFER_NOT_FOUND);
-    return;
+    throw new HttpError(404, ErrorCodes.TRANSFER_NOT_FOUND);
   }
   if (!transfer.remoteToken) {
-    sendError(response, 409, ErrorCodes.TRANSFER_STATE);
-    return;
+    throw new HttpError(409, ErrorCodes.TRANSFER_STATE);
   }
   if (transfer.status !== 'ready') {
-    sendError(response, 409, ErrorCodes.TRANSFER_STATE);
-    return;
+    throw new HttpError(409, ErrorCodes.TRANSFER_STATE);
   }
 
-  const declared = Number(request.headers['content-length'] ?? Number.NaN);
+  const declared = Number(contentLength ?? Number.NaN);
   if (Number.isFinite(declared) && declared !== transfer.file.size) {
     app.transfers.fail(transferId, ErrorCodes.TRANSFER_STATE);
     app.messages.setFileStatusByTransfer(transferId, 'failed', ErrorCodes.TRANSFER_STATE);
-    sendError(response, 400, ErrorCodes.TRANSFER_STATE);
-    return;
+    throw new HttpError(400, ErrorCodes.TRANSFER_STATE);
   }
 
   const target = app.peerTarget(transfer.peerId);
@@ -175,6 +259,7 @@ async function handleLocalUpload(
     transfer.file.size,
   );
 
+  void done.catch(() => {});
   let canceled = false;
   app.transfers.setCancel(transferId, () => {
     canceled = true;
@@ -192,6 +277,7 @@ async function handleLocalUpload(
   const meter = new Transform({
     transform(chunk: Buffer, _encoding, callback) {
       received += chunk.length;
+      if (received > transfer.file.size) return callback(new Error('FILE_SIZE_MISMATCH'));
       app.transfers.progress(transferId, received);
       callback(null, chunk);
     },
@@ -208,7 +294,6 @@ async function handleLocalUpload(
     }
     app.transfers.complete(transferId);
     app.messages.setFileStatusByTransfer(transferId, 'sent');
-    if (!response.writableEnded) sendJson(response, 200, { ok: true });
   } catch (error) {
     const state = app.transfers.get(transferId)?.status;
     if (!canceled && state !== 'canceled') {
@@ -217,9 +302,10 @@ async function handleLocalUpload(
       app.messages.setFileStatusByTransfer(transferId, 'failed', code);
       logger.debug(`上传 ${transfer.file.name} 失败：${String(error)}`);
     }
-    if (!response.writableEnded && !canceled) {
-      sendError(response, 502, ErrorCodes.TRANSFER_UPLOAD_FAILED);
-    }
+    throw new HttpError(
+      canceled ? 409 : 502,
+      canceled ? 'TRANSFER_CANCELED' : ErrorCodes.TRANSFER_UPLOAD_FAILED,
+    );
   } finally {
     app.transfers.clearCancel(transferId);
   }

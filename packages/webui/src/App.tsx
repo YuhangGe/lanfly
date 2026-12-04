@@ -34,6 +34,7 @@ import {
   desktopStop,
   forgetPeer,
   openDownloads,
+  pickNativeFiles,
   retryMessage,
   sendFile,
   sendMessage,
@@ -94,6 +95,7 @@ export default function App() {
     draft: '',
     unread: {} as Record<string, number>,
     dragging: false,
+    browserPickerFallback: false,
     addOpen: false,
     inputOpen: false,
     desktopOpen: false,
@@ -624,6 +626,21 @@ export default function App() {
     }
   }
 
+  async function chooseFiles() {
+    if (browserMode || model.browserPickerFallback) {
+      fileInput.value?.click();
+      return;
+    }
+    if (!model.activePeerId) return;
+    const [error, result] = await pickNativeFiles(model.activePeerId);
+    if (error) {
+      if (error.code === 'FILE_PICKER_UNAVAILABLE') model.browserPickerFallback = true;
+      pushToast(error.message, 'error');
+    }
+    for (const name of result?.failed ?? [])
+      pushToast(t('文件 {name} 发送失败', { name: truncate(name, 40) }), 'error');
+  }
+
   function pickFiles(event: Event) {
     const input = event.target as HTMLInputElement;
     const files = input.files ? [...input.files] : [];
@@ -1016,7 +1033,7 @@ export default function App() {
             </div>
             <div className="mt-1 text-neutral-70/80">
               {browserMode
-                ? t('下载邀请有效 30 分钟；发送页面需保持打开。')
+                ? t('下载邀请有效 30 分钟，发送端需保持在线。')
                 : t('组播不可用时，点击“添加设备”输入对方 IP。')}
             </div>
           </div>
@@ -1243,6 +1260,7 @@ export default function App() {
                       message={message}
                       onRetry={(id) => void retry(id)}
                       onCancel={(id) => void cancel(id)}
+                      onNotice={pushToast}
                       onCopied={(copied) =>
                         pushToast(
                           copied ? t('已复制消息') : t('复制失败'),
@@ -1271,7 +1289,7 @@ export default function App() {
                       className="mb-0.5 shrink-0 text-neutral-80 hover:bg-white/5 hover:text-neutral-110"
                       title={t('发送文件')}
                       aria-label={t('发送文件')}
-                      on:click={() => fileInput.value?.click()}
+                      on:click={() => void chooseFiles()}
                     >
                       <span className="icon-[codicon--attach] text-[17px]" aria-hidden="true" />
                     </Button>

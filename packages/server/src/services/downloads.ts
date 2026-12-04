@@ -78,6 +78,30 @@ export async function finalizeFile(
   throw new Error('无法为文件生成不重复的名称');
 }
 
+/** Let the desktop open a received file or show its location in the file manager. */
+export async function openSavedFile(file: string, reveal: boolean): Promise<void> {
+  let command: string;
+  let args: string[];
+  if (process.platform === 'darwin') {
+    command = 'open';
+    args = reveal ? ['-R', file] : [file];
+  } else if (process.platform === 'win32') {
+    command = 'explorer.exe';
+    args = reveal ? ['/select,', file] : [file];
+  } else {
+    command = 'xdg-open';
+    args = [reveal ? path.dirname(file) : file];
+  }
+  await new Promise<void>((resolve, reject) => {
+    const child = spawn(command, args, { stdio: 'ignore', windowsHide: true });
+    child.once('error', reject);
+    child.once('exit', (code) => {
+      if (code === 0 || (process.platform === 'win32' && code === 1)) resolve();
+      else reject(new Error('FILE_OPEN_FAILED'));
+    });
+  });
+}
+
 export function openDirectory(directory: string): void {
   const command =
     process.platform === 'darwin' ? 'open' : process.platform === 'win32' ? 'explorer' : 'xdg-open';

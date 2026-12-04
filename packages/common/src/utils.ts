@@ -2,6 +2,34 @@ import { MAX_NAME_LENGTH } from './constants';
 
 const SIZE_UNITS = ['B', 'KB', 'MB', 'GB', 'TB'];
 
+const imageTypes = new Map(
+  Object.entries({
+    png: 'image/png',
+    apng: 'image/apng',
+    jpg: 'image/jpeg',
+    jpeg: 'image/jpeg',
+    jfif: 'image/jpeg',
+    gif: 'image/gif',
+    webp: 'image/webp',
+    avif: 'image/avif',
+    bmp: 'image/bmp',
+    ico: 'image/x-icon',
+    svg: 'image/svg+xml',
+    tif: 'image/tiff',
+    tiff: 'image/tiff',
+    heic: 'image/heic',
+    heif: 'image/heif',
+  }),
+);
+
+export function previewImageType(file: { name: string; mime: string }): string | undefined {
+  const ext = /\.([a-z0-9]+)$/i.exec(file.name)?.[1].toLowerCase();
+  const fromName = ext && imageTypes.get(ext);
+  if (fromName) return fromName;
+  const mime = file.mime.toLowerCase();
+  return [...imageTypes.values()].includes(mime) ? mime : undefined;
+}
+
 /** 删除 ASCII 控制字符，避免它们进入设备名或文件名。 */
 export function stripControlChars(value: string): string {
   let result = '';

@@ -59,6 +59,14 @@ export function renameHost(peerId: string, name: string) {
 export function forgetPeer(options: WithInput<ForgetPeerInput>) {
   return request<void>('DELETE', `/peers/${encodeURIComponent(options.input.peerId)}`, options);
 }
+export function pickNativeFiles(peerId: string) {
+  return request<{ failed: string[] }>(
+    'POST',
+    '/transfers/pick',
+    { toastError: false },
+    { peerId },
+  );
+}
 export function sendFile(options: WithInput<SendFileInput>) {
   return request<SendFileResult>('POST', '/transfers', options, options.input);
 }
@@ -69,6 +77,12 @@ export function cancelTransfer(options: WithInput<TransferIdInput>) {
     options,
   );
 }
+export function openReceivedFile(id: string, action: 'open' | 'reveal') {
+  return request<void>('POST', `/transfers/${encodeURIComponent(id)}/${action}`, {
+    toastError: false,
+  });
+}
+
 export function openDownloads(options: RequestOptions = {}) {
   return request<{ path: string }>('POST', '/downloads/open', options);
 }

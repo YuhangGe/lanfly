@@ -3,8 +3,10 @@ import { t } from 'jinge';
 
 import type { UiMessage } from '../types';
 
+import { browserMode } from '../service/browser';
 import { ApiError } from '../service/http';
 import Button from './Button';
+import SavedFileMessage from './SavedFileMessage';
 
 const ARCHIVE = ['zip', 'rar', '7z', 'tar', 'gz', 'bz2', 'xz'];
 const IMAGE = ['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp', 'ico'];
@@ -52,7 +54,7 @@ function transferLabel(transfer: TransferView | undefined): string {
       return transfer.deferred
         ? transfer.direction === 'out'
           ? t('等待对方下载 · 邀请有效 30 分钟')
-          : t('点击下载 · 发送页面需在线')
+          : t('点击下载 · 发送端需在线')
         : t('准备发送…');
     case 'sending':
       return transfer.direction === 'out' ? t('发送中…') : t('接收中…');
@@ -63,8 +65,8 @@ function transferLabel(transfer: TransferView | undefined): string {
         if (!transfer.expiresAt) return t('已送达');
         return transfer.downloadedAt ? t('对方已下载') : t('等待对方下载');
       }
-      if (!transfer.downloadUrl) return t('已保存到下载目录');
-      return transfer.downloadedAt ? t('已下载 · 发送页面在线时可再次下载') : t('可下载');
+      if (!transfer.downloadUrl) return t('已保存');
+      return transfer.downloadedAt ? t('已下载 · 发送端在线时可再次下载') : t('可下载');
     case 'failed':
       return transfer.direction === 'out' ? t('发送失败') : t('接收失败');
     case 'canceled':
@@ -102,6 +104,7 @@ export default function MessageItem(props: {
   message: UiMessage;
   onRetry: (messageId: string) => void;
   onCancel: (transferId: string) => void;
+  onNotice: (text: string, kind: 'success' | 'error') => void;
   onCopied?: (copied: boolean) => void;
 }) {
   const copyable = props.message.kind === 'text' && Boolean(props.message.text);
@@ -171,6 +174,15 @@ export default function MessageItem(props: {
         >
           {props.message.kind === 'text' ? (
             <p className="m-0 break-words whitespace-pre-wrap">{props.message.text}</p>
+          ) : !browserMode &&
+            props.message.transfer?.direction === 'in' &&
+            props.message.transfer.status === 'completed' &&
+            props.message.transfer.savedName ? (
+            <SavedFileMessage
+              transfer={props.message.transfer}
+              icon={fileIcon(props.message.transfer.file.name)}
+              onNotice={props.onNotice}
+            />
           ) : (
             <div className="flex w-[min(300px,68vw)] items-center gap-2.5">
               <div

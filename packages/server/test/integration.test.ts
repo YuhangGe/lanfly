@@ -348,6 +348,20 @@ describe('双实例集成', () => {
     const second = await sendFileTo(a, b, 'Beta', 'note.txt', content);
     expect(second.savedName).toBe('note (1).txt');
 
+    const image = await sendFileTo(a, b, 'Beta', 'photo.png', Buffer.from([137, 80, 78, 71]));
+    const imagePath = '/api/v1/local/transfers/' + image.id + '/image';
+    const preview = await fetch(b.base + imagePath);
+    expect(preview.headers.get('content-type')).toContain('image/png');
+    expect(Buffer.from(await preview.arrayBuffer())).toEqual(
+      await readFile(path.join(outB, 'photo.png')),
+    );
+    expect((await fetch(a.base + imagePath)).status).toBe(404);
+    expect((await fetch(b.base + '/api/v1/local/transfers/' + first.id + '/image')).status).toBe(
+      415,
+    );
+    await rm(path.join(outB, 'photo.png'));
+    expect((await fetch(b.base + imagePath)).status).toBe(404);
+
     const third = await sendFileTo(a, b, 'Beta', '../../escape.txt', content);
     expect(third.savedName).toBe('escape.txt');
     expect(await readFile(path.join(outB, 'escape.txt'), 'utf8')).toBe(content.toString());
