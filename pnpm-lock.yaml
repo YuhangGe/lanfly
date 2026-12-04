@@ -643,6 +643,13 @@ packages:
     os: [linux]
     libc: [glibc]
 
+  '@oxfmt/binding-linux-riscv64-musl@0.81.0':
+    resolution: {integrity: sha512-4QJhg7Tl6mc1WAcOKUomxVT+laKbxJjDaNGWzkRWTATmA1l4w4c0XqraIZBvM29VXlGQj+PvseLcSk9XFr2Hbw==}
+    engines: {node: ^20.19.0 || >=22.12.0}
+    cpu: [riscv64]
+    os: [linux]
+    libc: [musl]
+
   '@oxfmt/binding-linux-s390x-gnu@0.81.0':
     resolution: {integrity: sha512-rbSQY9K1pS6v8JCJJNR1FE+qPSOLRnIS8HUVapi210M/FbrmWV/3in+S1wtA72YY0izcB7AuY7Wg3kQUQdziww==}
     engines: {node: ^20.19.0 || >=22.12.0}
@@ -1254,8 +1261,8 @@ packages:
   domutils@3.2.2:
     resolution: {integrity: sha512-6kZKyUajlDuqlHKVX1w7gyslj9MPIXzIFiz/rGu35uC1wMi+kMhQwGhl4lt9unC9Vb9INnY9Z3/ZA3+FhASLaw==}
 
-  enhanced-resolve@5.27.2:
-    resolution: {integrity: sha512-Cpp3nuaI7ZdgEsvVP6zzk08uxrfGTSUnDwijv6PZfe8qHjcUYv5X9bJF71WTt5HwOeaeVandf9zACK4jcWroNw==}
+  enhanced-resolve@5.27.1:
+    resolution: {integrity: sha512-QnT3ioXm47iCbUZ4yz+I04XStINU9hslvd0XuifFqp9VjkEP3tOAhmhfbRCn4W5uFlpP76XqzFh4eQ8wRGRWMQ==}
     engines: {node: '>=10.13.0'}
 
   entities@4.5.0:
@@ -1340,6 +1347,11 @@ packages:
   jinge-compiler-linux-arm64@4.3.1:
     resolution: {integrity: sha512-DZW96IfJTvgnJtzmyBpKplkOEorvzvS/+cuFpE/v7c6hrwnyJV/rRm6dy/7/PgB6XdLhZavffLFVp05yRVOIvw==}
     cpu: [arm64]
+    os: [linux]
+
+  jinge-compiler-linux-x64@4.3.1:
+    resolution: {integrity: sha512-lA4opL3gdgpUyWKij7ImfbM3sUk+XJLcFQN0+lAguw6sk54GtsroGyGy0M3Orx6QLv93f7E6m3PEsAuKWc76hQ==}
+    cpu: [x64]
     os: [linux]
 
   jinge-compiler-win32-x64@4.3.1:
@@ -1936,6 +1948,9 @@ snapshots:
   '@oxfmt/binding-linux-riscv64-gnu@0.81.0':
     optional: true
 
+  '@oxfmt/binding-linux-riscv64-musl@0.81.0':
+    optional: true
+
   '@oxfmt/binding-linux-s390x-gnu@0.81.0':
     optional: true
 
@@ -2089,7 +2104,7 @@ snapshots:
   '@tailwindcss/node@4.3.5':
     dependencies:
       '@jridgewell/remapping': 2.3.5
-      enhanced-resolve: 5.27.2
+      enhanced-resolve: 5.27.1
       jiti: 2.7.0
       lightningcss: 1.33.0
       magic-string: 1.4.5
@@ -2320,7 +2335,7 @@ snapshots:
       domelementtype: 2.3.0
       domhandler: 5.0.3
 
-  enhanced-resolve@5.27.2:
+  enhanced-resolve@5.27.1:
     dependencies:
       graceful-fs: 4.2.12
       tapable: 2.3.4
@@ -2431,6 +2446,9 @@ snapshots:
   jinge-compiler-linux-arm64@4.3.1:
     optional: true
 
+  jinge-compiler-linux-x64@4.3.1:
+    optional: true
+
   jinge-compiler-win32-x64@4.3.1:
     optional: true
 
@@ -2442,6 +2460,7 @@ snapshots:
       jinge-compiler-darwin-arm64: 4.3.1
       jinge-compiler-darwin-x64: 4.3.1
       jinge-compiler-linux-arm64: 4.3.1
+      jinge-compiler-linux-x64: 4.3.1
       jinge-compiler-win32-x64: 4.3.1
 
   jinge@4.3.0: {}
@@ -2554,6 +2573,7 @@ snapshots:
       '@oxfmt/binding-linux-arm64-musl': 0.81.0
       '@oxfmt/binding-linux-ppc64-gnu': 0.81.0
       '@oxfmt/binding-linux-riscv64-gnu': 0.81.0
+      '@oxfmt/binding-linux-riscv64-musl': 0.81.0
       '@oxfmt/binding-linux-s390x-gnu': 0.81.0
       '@oxfmt/binding-linux-x64-gnu': 0.81.0
       '@oxfmt/binding-linux-x64-musl': 0.81.0

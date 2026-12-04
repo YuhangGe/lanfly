@@ -10,6 +10,13 @@ allowBuilds:
   esbuild: true
 
 minimumReleaseAgeExclude:
+  - jinge@4.3.0
+  - jinge-compiler@4.3.1
+  - jinge-compiler-darwin-arm64@4.3.1
+  - jinge-compiler-darwin-x64@4.3.1
+  - jinge-compiler-linux-arm64@4.3.1
+  - jinge-compiler-linux-x64@4.3.1
+  - jinge-compiler-win32-x64@4.3.1
   - '@rolldown/binding-android-arm-eabi@1.2.18'
   - '@rolldown/binding-android-arm64@1.2.18'
   - '@rolldown/binding-darwin-arm64@1.2.18'
