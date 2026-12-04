@@ -33,6 +33,23 @@ import { TransferStore } from './transfers';
 
 const ONLINE_GRACE = 15_000;
 export const BROWSER_OFFER_TTL = 30 * 60_000;
+
+function uploadStreamError(error: unknown, canceled: boolean) {
+  if (
+    error instanceof Error &&
+    'code' in error &&
+    (error.code === 'ERR_STREAM_PREMATURE_CLOSE' ||
+      error.code === 'ECONNRESET' ||
+      error.code === 'EPIPE')
+  ) {
+    logger.debug(error);
+    return canceled
+      ? new HttpError(409, 'TRANSFER_CANCELED')
+      : new HttpError(502, 'TRANSFER_UPLOAD_FAILED');
+  }
+  return error;
+}
+
 const browserSchema = peerInfoSchema.extend({
   kind: z.literal('browser'),
   gatewayId: z.string().max(64),
@@ -716,7 +733,7 @@ export class BrowserNetwork {
           throw new Error('FILE_SIZE_MISMATCH');
         }
         const result = await done;
-        if (result.status !== 200) throw new Error('TRANSFER_UPLOAD_FAILED');
+        if (result.status !== 200) throw new HttpError(502, 'TRANSFER_UPLOAD_FAILED');
         const receipt = z
           .object({ downloadedAt: z.number().optional() })
           .parse(JSON.parse(result.body));
@@ -727,7 +744,8 @@ export class BrowserNetwork {
       inbox.messages.setFileStatusByTransfer(id, 'sent');
       return receipt;
     } catch (error) {
-      if (inbox.transfers.get(id)?.status !== 'canceled') {
+      const canceled = transfer.status === 'canceled' || transfer.error === 'TRANSFER_CANCELED';
+      if (!canceled) {
         inbox.transfers.fail(id, 'TRANSFER_UPLOAD_FAILED');
         inbox.messages.setFileStatusByTransfer(id, 'failed', 'TRANSFER_UPLOAD_FAILED');
       }
@@ -739,7 +757,7 @@ export class BrowserNetwork {
         active.id === sessionId
       )
         active.relay.fail('TRANSFER_UPLOAD_FAILED');
-      throw error;
+      throw uploadStreamError(error, canceled);
     } finally {
       delete transfer.uploading;
       inbox.transfers.clearCancel(id);
@@ -800,6 +818,8 @@ export class BrowserNetwork {
         inbox.transfers.update(id, { downloadedAt });
         this.#track(this.#notifyReceipt(id, incoming, { downloadedAt }));
         return { ok: true, downloadedAt };
+      } catch (error) {
+        throw uploadStreamError(error, transfer.error === 'TRANSFER_CANCELED');
       } finally {
         incoming.receiving = false;
       }

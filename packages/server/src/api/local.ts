@@ -24,16 +24,16 @@ import {
 import { constants } from 'node:fs';
 import { lstat, open } from 'node:fs/promises';
 import path from 'node:path';
-import { type Readable, Transform } from 'node:stream';
-import { pipeline } from 'node:stream/promises';
 
 import type { Application } from '../app';
 
-import { ErrorCodes, throwActionError } from '../core/errors';
+import { throwActionError } from '../core/errors';
 import { HttpError, isTrustedLocalRequest, sendJson, streamUploads } from '../core/http';
 import { logger } from '../logger';
 import { openSavedFile } from '../services/downloads';
-import { chooseNativeFiles, selectedFile } from '../services/native-files';
+import { sendSelectedFile, uploadToPeer } from '../services/file-sender';
+import { chooseNativeFiles } from '../services/native-files';
+import { mcpRoutes } from './mcp';
 
 async function savedFile(app: Application, id: string) {
   const transfer = app.transfers.get(id);
@@ -51,6 +51,7 @@ export function localRoutes(server: FastifyInstance, app: Application) {
   server.addHook('onRequest', async (request) => {
     if (!isTrustedLocalRequest(request.raw)) throw new HttpError(403, 'FORBIDDEN');
   });
+  server.register(async (mcp) => mcpRoutes(mcp, app));
   server.get<{ Querystring: { client?: string } }>('/events', (request, reply) => {
     reply.hijack();
     app.events.add(reply.raw, request.query.client === '2');
@@ -87,18 +88,8 @@ export function localRoutes(server: FastifyInstance, app: Application) {
         const failed: string[] = [];
         for (const file of files) {
           try {
-            const selected = await selectedFile(file);
-            if (app.network.peers().some((p) => p.id === peerId && p.kind === 'browser')) {
-              await app.network.sendFile(app.identity.id, peerId, selected.meta, selected);
-            } else {
-              const stream = await selected.read();
-              try {
-                const { transferId } = await app.sendFile({ peerId, file: selected.meta });
-                await uploadToPeer(app, transferId, stream);
-              } finally {
-                stream.destroy();
-              }
-            }
+            const { completion } = await sendSelectedFile(app, peerId, file);
+            await completion;
           } catch (error) {
             logger.debug(`发送所选文件失败：${String(error)}`);
             failed.push(path.basename(file));
@@ -225,88 +216,4 @@ async function handleLocalUpload(
 
   await uploadToPeer(app, transferId, request, request.headers['content-length']);
   sendJson(response, 200, { ok: true });
-}
-
-async function uploadToPeer(
-  app: Application,
-  transferId: string,
-  request: Readable,
-  contentLength?: string,
-) {
-  const transfer = app.transfers.get(transferId);
-  if (!transfer || transfer.direction !== 'out') {
-    throw new HttpError(404, ErrorCodes.TRANSFER_NOT_FOUND);
-  }
-  if (!transfer.remoteToken) {
-    throw new HttpError(409, ErrorCodes.TRANSFER_STATE);
-  }
-  if (transfer.status !== 'ready') {
-    throw new HttpError(409, ErrorCodes.TRANSFER_STATE);
-  }
-
-  const declared = Number(contentLength ?? Number.NaN);
-  if (Number.isFinite(declared) && declared !== transfer.file.size) {
-    app.transfers.fail(transferId, ErrorCodes.TRANSFER_STATE);
-    app.messages.setFileStatusByTransfer(transferId, 'failed', ErrorCodes.TRANSFER_STATE);
-    throw new HttpError(400, ErrorCodes.TRANSFER_STATE);
-  }
-
-  const target = app.peerTarget(transfer.peerId);
-  const { request: remoteRequest, done } = app.remote.openUpload(
-    target,
-    transfer.id,
-    transfer.remoteToken,
-    transfer.file.size,
-  );
-
-  void done.catch(() => {});
-  let canceled = false;
-  app.transfers.setCancel(transferId, () => {
-    canceled = true;
-    request.destroy();
-    remoteRequest.destroy(new Error('canceled'));
-  });
-  app.transfers.update(transferId, { status: 'sending' });
-
-  request.on('aborted', () => {
-    canceled = true;
-    remoteRequest.destroy(new Error('client aborted'));
-  });
-
-  let received = 0;
-  const meter = new Transform({
-    transform(chunk: Buffer, _encoding, callback) {
-      received += chunk.length;
-      if (received > transfer.file.size) return callback(new Error('FILE_SIZE_MISMATCH'));
-      app.transfers.progress(transferId, received);
-      callback(null, chunk);
-    },
-  });
-
-  try {
-    await pipeline(request, meter, remoteRequest);
-    const result = await done;
-    if (result.status !== 200) {
-      throw new Error(`peer rejected upload: ${result.status} ${result.body.slice(0, 200)}`);
-    }
-    if (received !== transfer.file.size) {
-      throw new Error(`upload size mismatch: ${received} != ${transfer.file.size}`);
-    }
-    app.transfers.complete(transferId);
-    app.messages.setFileStatusByTransfer(transferId, 'sent');
-  } catch (error) {
-    const state = app.transfers.get(transferId)?.status;
-    if (!canceled && state !== 'canceled') {
-      const code = ErrorCodes.TRANSFER_UPLOAD_FAILED;
-      app.transfers.fail(transferId, code);
-      app.messages.setFileStatusByTransfer(transferId, 'failed', code);
-      logger.debug(`上传 ${transfer.file.name} 失败：${String(error)}`);
-    }
-    throw new HttpError(
-      canceled ? 409 : 502,
-      canceled ? 'TRANSFER_CANCELED' : ErrorCodes.TRANSFER_UPLOAD_FAILED,
-    );
-  } finally {
-    app.transfers.clearCancel(transferId);
-  }
 }

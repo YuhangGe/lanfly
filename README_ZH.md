@@ -36,6 +36,17 @@
 
 要求：Node.js 22 或更高版本；设备在同一个局域网内。macOS 的键鼠共享和远程桌面需要 macOS 12 或以上（远程桌面要求 12.3+）。
 
+### 从命令行发送文件
+
+在另一个终端运行以下命令。先从设备列表复制目标设备的 `peerId`，再从当前目录发送文件：
+
+```sh
+npx lanfly devices --json
+npx lanfly send ./dist/app.zip --to <peerId> --json
+```
+
+发给电脑时，命令等待传输完成；发给手机浏览器时，返回下载邀请的 `transferId` 和状态 `awaiting_download`。省略 `--json` 可查看文本输出。命令连接本机已启动的 lanfly，也可用 `--port <端口>` 指定实例。服务未启动时命令会报错，请先运行 `npx lanfly --no-open`。
+
 ### 常用选项
 
 | 参数             | 作用                                                              |
@@ -129,6 +140,15 @@ Caps Lock 由原生键盘监听捕获并作为输入法切换发送，对端选�
 - 或直接粘贴截图。
 
 支持多选、进度显示和取消。文件从发送页面流式传输，不在中间主机缓存；重名时自动命名为 `文件 (1).ext`，不会覆盖原文件。发给主机时默认自动接收；发给浏览器时需要接收方点击下载邀请。请只在可信网络中运行。
+
+## 本机 Agent 接入（MCP）
+
+在 Agent 的 MCP 配置中选择 Streamable HTTP，地址填 `http://127.0.0.1:8087/mcp`。已启动 lanfly 时可直接连接。需要启动时，Agent 可在后台运行 `npx lanfly bimoci --no-open`；如果端口被占用，使用启动日志里显示的实际端口。MCP 仅接受本机连接。
+
+- `list_devices()` 返回当前房间、本机名称和设备列表。发送时使用列表中的 `peerId`。
+- `send_message(peerId, text)` 发送聊天消息。
+- `send_file(peerId, path)` 从本机绝对路径流式发送文件，返回 `transferId`。手机浏览器收到邀请后可在 30 分钟内开始下载。
+- `get_transfer(transferId, waitMs?)` 返回状态和已传字节数。默认立即返回，也可等待最多 30 秒。手机尚未领取时状态为 `awaiting_download`，传输完成时为 `completed`。
 
 ## Room ID
 

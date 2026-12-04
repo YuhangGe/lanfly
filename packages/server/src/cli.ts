@@ -3,6 +3,7 @@ import { spawn } from 'node:child_process';
 import { parseArgs } from 'node:util';
 
 import { Application } from './app';
+import { CLIENT_HELP, runClientCommand } from './cli-client';
 import { loadServerConfig, type ServerConfig } from './config';
 import { logger, setVerbose } from './logger';
 import { VERSION } from './version';
@@ -23,6 +24,12 @@ const HELP = `lanfly ${VERSION}
 
 用法：
   npx lanfly [ROOM ID] [选项]
+${CLIENT_HELP}
+
+使用已启动的本机服务：
+  lanfly devices --json
+  lanfly send ./dist/app.zip --to <peerId> --json
+  房间名为 devices 或 send 时，使用 lanfly -- <ROOM ID> 启动。
 
 ROOM ID 不指定时读取 data.json，首次随机生成 6 位数字并保存；指定时覆盖保存值。
 
@@ -128,6 +135,17 @@ function openBrowser(url: string): void {
 }
 
 async function main(): Promise<void> {
+  const [command, ...args] = process.argv.slice(2);
+  if (command === 'devices' || command === 'send') {
+    try {
+      await runClientCommand(command, args);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      console.error(args.includes('--json') ? JSON.stringify({ error: message }) : message);
+      process.exitCode = 1;
+    }
+    return;
+  }
   const options = parseCli();
   setVerbose(options.verbose);
 
@@ -158,12 +176,19 @@ async function main(): Promise<void> {
     fail('lanfly 启动失败。');
   }
 
+  if (app.state.get('lastPort') !== port)
+    await app.state
+      .set('lastPort', port)
+      .catch((error) => logger.warn(`无法记录本机端口：${String(error)}`));
+
   const self = app.identity;
   console.log('');
   console.log(`  \x1b[36m\x1b[1mlanfly\x1b[0m \x1b[90mv${VERSION}\x1b[0m`);
   console.log(`  设备      ${self.name}`);
-  console.log(`  Room ID   ${self.roomId} （其它主机运行 npx lanfly ${self.roomId} 加入）`);
+  const roomArg = ['send', 'devices'].includes(self.roomId) ? `-- ${self.roomId}` : self.roomId;
+  console.log(`  Room ID   ${self.roomId} （其它主机运行 npx lanfly ${roomArg} 加入）`);
   console.log(`  本地      \x1b[4m${self.url}\x1b[0m`);
+  console.log(`  本机 MCP  ${self.url}/mcp`);
   console.log(`  局域网    http://${self.host}:${port} （浏览器接入或手动添加设备）`);
   console.log(`  下载目录  ${self.downloadsDir}`);
   console.log(`  配置文件  ${app.input.store.file}`);

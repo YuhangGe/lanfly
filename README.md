@@ -36,6 +36,17 @@ English | [简体中文](README_ZH.md)
 
 Requirements: Node.js 22 or later; both devices on the same LAN. Keyboard/mouse sharing and remote desktop require macOS 12 or later (remote desktop requires 12.3+).
 
+### Send a file from the command line
+
+In another terminal, list the devices, copy the destination’s `peerId`, and send a file from your working directory:
+
+```sh
+npx lanfly devices --json
+npx lanfly send ./dist/app.zip --to <peerId> --json
+```
+
+When sending to a computer, the command waits for completion. For a phone browser, it returns the invitation’s `transferId` and the status `awaiting_download`. Omit `--json` for text output. Both commands connect to an existing local instance. Use `--port <port>` to select one explicitly. If none is running, the commands exit with an error. Start the service with `npx lanfly --no-open`.
+
 ### Common options
 
 | Option           | Description                                                                                   |
@@ -129,6 +140,15 @@ Manually added devices stay in the list and appear gray when offline.
 - or paste a screenshot.
 
 Multi-select, progress, and cancellation are supported. Files stream from the sending page and are not cached on the intermediary host. Name collisions become `file (1).ext` and never overwrite existing files. Files sent to a host are accepted automatically; files sent to a browser require the receiver to click the download invitation. Only use lanfly on a trusted network.
+
+## Local agents (MCP)
+
+Configure your agent to use Streamable HTTP at `http://127.0.0.1:8087/mcp`. Connect directly to a running lanfly instance. To start one, the agent can run `npx lanfly bimoci --no-open` in the background. If the port is busy, use the port printed at startup. MCP accepts local connections only.
+
+- `list_devices()` returns the room, local device name, and peers. Use the listed `peerId` to address a device.
+- `send_message(peerId, text)` sends a chat message.
+- `send_file(peerId, path)` streams a file from an absolute path on the local host and returns a `transferId`. Phone browsers have 30 minutes to start the download.
+- `get_transfer(transferId, waitMs?)` returns the status and byte count immediately or waits up to 30 seconds. A pending browser invitation shows `awaiting_download`. A finished transfer shows `completed`.
 
 ## Room ID
 

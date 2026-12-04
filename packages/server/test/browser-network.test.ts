@@ -1,5 +1,8 @@
 import type { AppState, FileUploadRequest, SendFileResult } from '@lanfly/common';
 
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import { CallToolResultSchema } from '@modelcontextprotocol/sdk/types.js';
 import { afterEach, describe, expect, it, spyOn } from 'bun:test';
 import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { createServer, request as httpRequest } from 'node:http';
@@ -9,6 +12,7 @@ import path from 'node:path';
 import { Application } from '../src/app';
 import { createServerConfig } from '../src/config';
 import { randomToken } from '../src/core/security';
+import { logger } from '../src/logger';
 import { BROWSER_OFFER_TTL } from '../src/services/browser-network';
 import { temporaryPath } from '../src/services/downloads';
 import * as nativeFiles from '../src/services/native-files';
@@ -146,6 +150,138 @@ async function listen(device: Device, onRequest?: (request: FileUploadRequest) =
 }
 
 describe('browser devices and one-hop routing', () => {
+  it('serves MCP locally and shares messages and streaming transfers with the WebUI', async () => {
+    const a = await host('sender');
+    const b = await host('receiver');
+    await connect(a, b);
+    const phone = await join(b.app, 'phone');
+    await sync();
+    const url = new URL('/mcp', base(a.app));
+    const client = new Client({ name: 'test-agent', version: '1.0' });
+    try {
+      await client.connect(new StreamableHTTPClientTransport(url));
+      expect(client.getServerVersion()?.name).toBe('lanfly');
+      expect((await client.listTools()).tools.map((t) => t.name).sort()).toEqual([
+        'get_transfer',
+        'list_devices',
+        'send_file',
+        'send_message',
+      ]);
+      const call = async (name: string, args: Record<string, unknown> = {}) => {
+        const res = await client.callTool({ name, arguments: args });
+        expect(res.isError).not.toBe(true);
+        return CallToolResultSchema.parse(res).structuredContent!;
+      };
+      const room = await call('list_devices');
+      expect(room.roomId).toBe(a.app.identity.roomId);
+      expect(room.devices).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ peerId: b.id, online: true, kind: 'native' }),
+          expect.objectContaining({ peerId: phone.id, online: true, kind: 'browser' }),
+        ]),
+      );
+      await call('send_message', { peerId: b.id, text: 'from MCP' });
+      expect((await state(b)).messages.some((m) => m.text === 'from MCP')).toBe(true);
+
+      const bytes = Buffer.alloc(1024 * 1024, 42);
+      const file = path.join(a.app.identity.downloadsDir, 'mcp.bin');
+      await writeFile(file, bytes);
+      const pc = await call('send_file', { peerId: b.id, path: file });
+      expect(await call('get_transfer', { transferId: pc.transferId, waitMs: 5000 })).toMatchObject(
+        { status: 'completed', bytes: bytes.length },
+      );
+      expect(await readFile(path.join(b.app.identity.downloadsDir, 'mcp.bin'))).toEqual(bytes);
+
+      const offer = await call('send_file', { peerId: phone.id, path: file });
+      expect(
+        await call('get_transfer', { transferId: offer.transferId, waitMs: 20 }),
+      ).toMatchObject({ status: 'awaiting_download', bytes: 0 });
+      const response = await fetch(base(b.app) + '/api/v1/browser/download/' + offer.transferId, {
+        headers: { cookie: phone.cookie! },
+      });
+      expect(response.ok).toBe(true);
+      expect(Buffer.from(await response.arrayBuffer())).toEqual(bytes);
+      expect(
+        await call('get_transfer', { transferId: offer.transferId, waitMs: 5000 }),
+      ).toMatchObject({ status: 'completed', bytes: bytes.length });
+      for (const args of [
+        { peerId: b.id, path: 'relative.txt' },
+        { peerId: b.id, path: file + '.missing' },
+      ]) {
+        expect((await client.callTool({ name: 'send_file', arguments: args })).isError).toBe(true);
+      }
+    } finally {
+      await client.close();
+    }
+  });
+
+  it('lists devices and sends relative paths through the CLI without starting another server', async () => {
+    const a = await host('sender');
+    const b = await host('receiver');
+    await connect(a, b);
+    const phone = await join(a.app, 'phone');
+    const cwd = a.app.identity.downloadsDir;
+    async function run(port: number, ...args: string[]) {
+      const proc = Bun.spawn(
+        [
+          process.execPath,
+          path.resolve(import.meta.dir, '../src/cli.ts'),
+          ...args,
+          '--port',
+          String(port),
+          '--json',
+        ],
+        { cwd, stdout: 'pipe', stderr: 'pipe' },
+      );
+      const [code, out, err] = await Promise.all([
+        proc.exited,
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+      ]);
+      return { code, out, err };
+    }
+    const port = a.app.identity.port;
+    const devices = await run(port, 'devices');
+    expect(devices.code).toBe(0);
+    expect(JSON.parse(devices.out).devices).toContainEqual(
+      expect.objectContaining({ peerId: b.id }),
+    );
+    await writeFile(path.join(cwd, 'test file.txt'), 'cli payload');
+    const sent = await run(port, 'send', './test file.txt', '--to', b.id);
+    expect(sent.code).toBe(0);
+    expect(JSON.parse(sent.out).status).toBe('completed');
+    expect(await readFile(path.join(b.app.identity.downloadsDir, 'test file.txt'), 'utf8')).toBe(
+      'cli payload',
+    );
+    const offered = await run(port, 'send', './test file.txt', '--to', phone.id);
+    expect(offered.code).toBe(0);
+    expect(JSON.parse(offered.out).status).toBe('awaiting_download');
+    const offlinePort = b.app.identity.port;
+    await b.app.stop();
+    apps.splice(apps.indexOf(b.app), 1);
+    for (const args of [['devices'], ['send', './test file.txt', '--to', b.id]]) {
+      const offline = await run(offlinePort, ...args);
+      expect(offline.code).toBe(1);
+      expect(offline.out).toBe('');
+      expect(JSON.parse(offline.err).error).toContain('npx lanfly --no-open');
+    }
+  });
+
+  it('restricts MCP to local agent requests', async () => {
+    const a = await host('host');
+    const url = base(a.app) + '/mcp';
+    expect((await fetch(url)).status).toBe(405);
+    const rejectedHeaders: Record<string, string>[] = [
+      { origin: 'https://example.com' },
+      { host: 'example.com' },
+      { origin: 'http://localhost:12345' },
+    ];
+    for (const headers of rejectedHeaders) {
+      const response = await fetch(url, { method: 'POST', headers, body: '{}' });
+      expect(response.status).toBe(403);
+    }
+  });
+
   it('records the browser source address and exposes it as the device IP', async () => {
     const a = await host('Host');
     const browser = await join(a.app, 'Android 浏览器');
@@ -464,6 +600,7 @@ describe('browser devices and one-hop routing', () => {
   );
 
   it('aborts the upstream upload when a cross-host download is canceled mid-stream', async () => {
+    using errors = spyOn(logger, 'error');
     const a = await host('A');
     const b = await host('B');
     await connect(a, b);
@@ -519,6 +656,7 @@ describe('browser devices and one-hop routing', () => {
     expect(await readdir(a.app.identity.downloadsDir)).toEqual([]);
     expect(await readdir(b.app.identity.downloadsDir)).toEqual([]);
     request.destroy();
+    expect(errors).not.toHaveBeenCalled();
   });
 
   it('handles offline or unresponsive senders without leaving a waiting download', async () => {

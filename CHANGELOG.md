@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.6 — 2026-12-04
+
+- List devices with `lanfly devices` and send a file with `lanfly send <file> --to <peerId>`. Both commands support `--json`.
+- Local agents can use MCP to list devices in the room, send messages and files, and check file transfer progress.
+
 ## 0.3.5 — 2026-12-04
 
 - Send multiple files at once with the desktop file picker. When sending to a phone, you can close the sender’s page and the phone can still download until the invitation expires.
