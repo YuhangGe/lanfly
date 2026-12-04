@@ -6,7 +6,9 @@ English | [简体中文](README_ZH.md)
 
 `lanfly` is a small LAN tool: run one command on two devices and they discover each other automatically. Chat, drag files over, or control another Mac directly. No account, cloud service, or central server is required — the browser is the interface.
 
-![lanfly interface](docs/lanfly.png)
+|                                              Chat and file transfer                                               |                                                     Remote desktop                                                     |
+| :---------------------------------------------------------------------------------------------------------------: | :--------------------------------------------------------------------------------------------------------------------: |
+| [![Send a message, drag in a file, and preview a received image](docs/demos/chat-en.gif)](docs/demos/chat-en.gif) | [![Connect to another Mac, drag a window, and enter fullscreen](docs/demos/desktop-en.gif)](docs/demos/desktop-en.gif) |
 
 ## What it does
 

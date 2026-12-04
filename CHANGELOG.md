@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.7 — 2026-12-04
+
+- The English and Chinese READMEs now show side-by-side demos of chat and file transfer, and of controlling a remote Mac.
+
 ## 0.3.6 — 2026-12-04
 
 - List devices with `lanfly devices` and send a file with `lanfly send <file> --to <peerId>`. Both commands support `--json`.

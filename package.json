@@ -1,6 +1,6 @@
 {
   "name": "lanfly",
-  "version": "0.3.6",
+  "version": "0.3.7",
   "description": "A lightweight all-in-one LAN toolkit: chat and file transfer with automatic peer discovery, Synergy-style keyboard/mouse sharing across Macs, and RustDesk-style remote desktop in the browser. No accounts, cloud, or central server.",
   "keywords": [
     "chat",
@@ -26,6 +26,7 @@
     "!dist/data.json",
     "!dist/data.json.*.tmp",
     "docs/lanfly.png",
+    "docs/demos/*.gif",
     "CHANGELOG.md",
     "CHANGELOG_ZH.md"
   ],
@@ -66,8 +67,8 @@
     "typescript": "^7.0.2"
   },
   "optionalDependencies": {
-    "lanfly-input-darwin-arm64": "0.3.6",
-    "lanfly-input-darwin-x64": "0.3.6"
+    "lanfly-input-darwin-arm64": "0.3.7",
+    "lanfly-input-darwin-x64": "0.3.7"
   },
   "lint-staged": {
     "*.{ts,tsx}": [
