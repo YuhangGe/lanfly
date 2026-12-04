@@ -1,9 +1,10 @@
+import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 
 import {
   DESKTOP_TOKEN_HEADER,
   helloRequestSchema,
-  JSON_BODY_LIMIT,
+  hostNameInput,
   PEER_DESKTOP_PREFIX,
   PEER_HELLO_PATH,
   PEER_INFO_PATH,
@@ -18,267 +19,127 @@ import { unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { z } from 'zod';
 
 import type { Application } from '../app';
 
-import { ErrorCodes, isActionFailure } from '../core/errors';
-import { clientAddress, HttpError, readBody, sendError, sendJson } from '../core/http';
+import { ErrorCodes } from '../core/errors';
+import { clientAddress, HttpError, streamUploads, sendError, sendJson } from '../core/http';
 import { safeTokenEquals, matchesRoom } from '../core/security';
 import { logger } from '../logger';
 import { finalizeFile, temporaryPath } from '../services/downloads';
 
-export async function handlePeerRequest(
-  app: Application,
-  request: IncomingMessage,
-  response: ServerResponse,
-  pathname: string,
-  search: string,
-): Promise<void> {
-  const host = clientAddress(request) || '0.0.0.0';
-  const fullPath = `${pathname}${search}`;
-  if (!matchesRoom(app.identity.room, request.headers)) {
-    sendError(response, 401, 'ROOM_MISMATCH');
-    return;
-  }
-
-  if (pathname.startsWith(PEER_DESKTOP_PREFIX)) {
-    if (request.method !== 'POST') {
-      sendError(response, 405, 'METHOD_NOT_ALLOWED');
-      return;
-    }
-    const body = await readJsonAuthorized(app, request, response, fullPath);
-    if (!body) return;
-    const sourceId = String(request.headers['x-lanfly-id'] ?? '');
-    if (!sourceId) {
-      sendError(response, 401, 'DESKTOP_UNAUTHORIZED');
-      return;
-    }
-    const rawToken = request.headers[DESKTOP_TOKEN_HEADER];
-    const token = Array.isArray(rawToken) ? rawToken[0] : rawToken;
-    try {
-      const result = await app.desktop.handlePeer(
-        pathname.slice(PEER_DESKTOP_PREFIX.length),
-        body,
-        host,
-        sourceId,
-        token,
+export function peerRoutes(server: FastifyInstance, app: Application) {
+  server.addHook('onRequest', async (req) => {
+    if (!matchesRoom(app.identity.room, req.headers)) throw new HttpError(401, 'ROOM_MISMATCH');
+  });
+  server.put<{ Params: { id: string } }>(
+    '/api/v1/peer/hosts/:id/name',
+    { onRequest: (req) => requireDirectPeer(app, req) },
+    async (req) => {
+      if (req.params.id !== app.identity.id) throw new HttpError(404, 'PEER_NOT_FOUND');
+      return app.renameSelf(hostNameInput.parse(req.body).name);
+    },
+  );
+  server.get(PEER_INFO_PATH, async () => app.identity.info);
+  server.post(PEER_HELLO_PATH, async (req) => {
+    app.handlePeerHello(helloRequestSchema.parse(req.body).from, clientAddress(req.raw));
+    return { info: app.identity.info };
+  });
+  server.post(PEER_MESSAGES_PATH, async (req) => {
+    app.handlePeerMessage(peerMessageSchema.parse(req.body), clientAddress(req.raw));
+    return { ok: true };
+  });
+  server.post(PEER_TRANSFERS_PATH, async (req) =>
+    app.handlePeerOffer(transferOfferSchema.parse(req.body), clientAddress(req.raw)),
+  );
+  for (const operation of [
+    'display',
+    'request',
+    'accept',
+    'reject',
+    'offer',
+    'ice',
+    'stop',
+    'state',
+    'error',
+  ]) {
+    server.post(PEER_DESKTOP_PREFIX + operation, async (req) => {
+      const sourceId = String(req.headers['x-lanfly-id'] ?? '');
+      if (!sourceId) throw new HttpError(401, 'DESKTOP_UNAUTHORIZED');
+      const token = req.headers[DESKTOP_TOKEN_HEADER];
+      return (
+        (await app.desktop.handlePeer(
+          operation,
+          req.body,
+          clientAddress(req.raw),
+          sourceId,
+          Array.isArray(token) ? token[0] : token,
+        )) ?? { ok: true }
       );
-      sendJson(response, 200, result ?? { ok: true });
-    } catch (error) {
-      if (isActionFailure(error)) {
-        sendError(response, desktopStatus(error.code), error.code);
-        return;
-      }
-      if (error instanceof HttpError) {
-        sendError(response, error.status, error.message);
-        return;
-      }
-      if (error instanceof z.ZodError) {
-        sendError(response, 400, 'BAD_REQUEST');
-        return;
-      }
-      logger.error(error);
-      sendError(response, 500, ErrorCodes.INTERNAL_ERROR);
-    }
-    return;
+    });
   }
-
-  if (pathname.startsWith('/api/v1/peer/browser-upload/') && request.method === 'PUT') {
-    try {
-      await app.network.receiveUpload(
-        pathname.slice('/api/v1/peer/browser-upload/'.length),
-        String(request.headers['x-lanfly-transfer-token'] ?? ''),
-        request,
-        response,
-      );
-    } catch (error) {
-      if (!response.headersSent)
-        sendError(
-          response,
-          error instanceof HttpError ? error.status : 500,
-          error instanceof Error ? error.message : 'TRANSFER_UPLOAD_FAILED',
+  server.register(
+    async (browser) => {
+      browser.addHook('onRequest', (req) => requireDirectPeer(app, req));
+      browser.post('/roster', async (req) => {
+        app.network.acceptRoster(req.body, sourceId(req));
+        return { from: app.identity.info, browsers: app.network.localRoster() };
+      });
+      browser.post('/request-file', async (req) => {
+        await app.network.requestFile(req.body, sourceId(req));
+        return { ok: true };
+      });
+      browser.post('/cancel-file', async (req) => {
+        app.network.cancelFile(req.body, sourceId(req));
+        return { ok: true };
+      });
+      browser.post('/cancel-offer', async (req) => {
+        app.network.cancelOffer(req.body, sourceId(req));
+        return { ok: true };
+      });
+      browser.post('/receipt', async (req) => {
+        app.network.receiveReceipt(req.body, sourceId(req));
+        return { ok: true };
+      });
+      browser.post('/deliver', async (req) => app.network.receive(req.body, sourceId(req)));
+    },
+    { prefix: '/api/v1/peer/browser' },
+  );
+  server.register(async (uploads) => {
+    streamUploads(uploads);
+    uploads.put<{ Params: { id: string } }>(
+      '/api/v1/peer/browser-upload/:id',
+      async (req, reply) => {
+        await app.network.receiveUpload(
+          req.params.id,
+          String(req.headers['x-lanfly-transfer-token'] ?? ''),
+          req.raw,
+          reply.raw,
         );
-    }
-    return;
-  }
-  if (pathname.startsWith('/api/v1/peer/browser/') && request.method === 'POST') {
-    const body = await readJsonAuthorized(app, request, response, fullPath);
-    if (!body) return;
-    const id = String(request.headers['x-lanfly-id'] ?? '');
-    const peer = app.peers.get(id);
-    const sameHost =
-      peer &&
-      (peer.host === host ||
-        (await lookup(peer.host, { all: true }).catch(() => [])).some(
-          (address) => address.address === host,
-        ));
-    if (!peer || !sameHost) {
-      sendError(response, 403, 'DIRECT_PEER_REQUIRED');
-      return;
-    }
-    try {
-      if (pathname.endsWith('/roster')) {
-        app.network.acceptRoster(body, id);
-        sendJson(response, 200, { from: app.identity.info, browsers: app.network.localRoster() });
-      } else if (pathname.endsWith('/request-file')) {
-        await app.network.requestFile(body, id);
-        sendJson(response, 200, { ok: true });
-      } else if (pathname.endsWith('/cancel-file')) {
-        app.network.cancelFile(body, id);
-        sendJson(response, 200, { ok: true });
-      } else if (pathname.endsWith('/cancel-offer')) {
-        app.network.cancelOffer(body, id);
-        sendJson(response, 200, { ok: true });
-      } else if (pathname.endsWith('/receipt')) {
-        app.network.receiveReceipt(body, id);
-        sendJson(response, 200, { ok: true });
-      } else if (pathname.endsWith('/deliver')) {
-        sendJson(response, 200, app.network.receive(body, id));
-      } else sendError(response, 404, 'NOT_FOUND');
-    } catch (error) {
-      sendError(
-        response,
-        error instanceof HttpError ? error.status : 400,
-        error instanceof Error ? error.message : 'BAD_REQUEST',
-      );
-    }
-    return;
-  }
-
-  if (pathname === PEER_INFO_PATH) {
-    if (request.method !== 'GET') {
-      sendError(response, 405, 'METHOD_NOT_ALLOWED');
-      return;
-    }
-    if (!authorize(app, request, fullPath, Buffer.alloc(0))) {
-      sendError(response, 401, 'UNAUTHORIZED');
-      return;
-    }
-    sendJson(response, 200, app.identity.info);
-    return;
-  }
-
-  if (pathname === PEER_HELLO_PATH) {
-    if (request.method !== 'POST') {
-      sendError(response, 405, 'METHOD_NOT_ALLOWED');
-      return;
-    }
-    const body = await readJsonAuthorized(app, request, response, fullPath);
-    if (!body) return;
-    const parsed = helloRequestSchema.safeParse(body);
-    if (!parsed.success) {
-      sendError(response, 400, 'BAD_REQUEST');
-      return;
-    }
-    try {
-      app.handlePeerHello(parsed.data.from, host);
-      sendJson(response, 200, { info: app.identity.info });
-    } catch (error) {
-      sendPeerError(response, error);
-    }
-    return;
-  }
-
-  if (pathname === PEER_MESSAGES_PATH) {
-    if (request.method !== 'POST') {
-      sendError(response, 405, 'METHOD_NOT_ALLOWED');
-      return;
-    }
-    const body = await readJsonAuthorized(app, request, response, fullPath);
-    if (!body) return;
-    const parsed = peerMessageSchema.safeParse(body);
-    if (!parsed.success) {
-      sendError(response, 400, 'BAD_REQUEST');
-      return;
-    }
-    try {
-      app.handlePeerMessage(parsed.data, host);
-      sendJson(response, 200, { ok: true });
-    } catch (error) {
-      sendPeerError(response, error);
-    }
-    return;
-  }
-
-  if (pathname === PEER_TRANSFERS_PATH) {
-    if (request.method !== 'POST') {
-      sendError(response, 405, 'METHOD_NOT_ALLOWED');
-      return;
-    }
-    const body = await readJsonAuthorized(app, request, response, fullPath);
-    if (!body) return;
-    const parsed = transferOfferSchema.safeParse(body);
-    if (!parsed.success) {
-      sendError(response, 400, 'BAD_REQUEST');
-      return;
-    }
-    try {
-      const result = app.handlePeerOffer(parsed.data, host);
-      sendJson(response, 200, result);
-    } catch (error) {
-      sendPeerError(response, error);
-    }
-    return;
-  }
-
-  if (pathname.startsWith(`${PEER_TRANSFERS_PATH}/`) && request.method === 'PUT') {
-    const rawId = pathname.slice(PEER_TRANSFERS_PATH.length + 1);
-    if (!rawId || rawId.includes('/')) {
-      sendError(response, 404, 'NOT_FOUND');
-      return;
-    }
-    let transferId: string;
-    try {
-      transferId = decodeURIComponent(rawId);
-    } catch {
-      sendError(response, 400, 'BAD_REQUEST');
-      return;
-    }
-    await handleIncomingUpload(app, request, response, transferId);
-    return;
-  }
-
-  sendError(response, 404, 'NOT_FOUND');
+        reply.hijack();
+      },
+    );
+    uploads.put<{ Params: { id: string } }>(PEER_TRANSFERS_PATH + '/:id', async (req, reply) => {
+      await handleIncomingUpload(app, req.raw, reply.raw, req.params.id);
+      reply.hijack();
+    });
+  });
+}
+async function requireDirectPeer(app: Application, req: FastifyRequest) {
+  const peer = app.peers.get(sourceId(req));
+  const host = clientAddress(req.raw);
+  if (
+    !peer ||
+    !(
+      peer.host === host ||
+      (await lookup(peer.host, { all: true }).catch(() => [])).some((a) => a.address === host)
+    )
+  )
+    throw new HttpError(403, 'DIRECT_PEER_REQUIRED');
 }
 
-async function readJsonAuthorized(
-  app: Application,
-  request: IncomingMessage,
-  response: ServerResponse,
-  fullPath: string,
-): Promise<unknown> {
-  let body: Buffer;
-  try {
-    body = await readBody(request, JSON_BODY_LIMIT);
-  } catch (error) {
-    const status = error instanceof HttpError ? error.status : 400;
-    sendError(response, status, 'BAD_REQUEST');
-    return undefined;
-  }
-  if (!authorize(app, request, fullPath, body)) {
-    sendError(response, 401, 'UNAUTHORIZED');
-    return undefined;
-  }
-  if (!body.length) {
-    sendError(response, 400, 'BAD_REQUEST');
-    return undefined;
-  }
-  try {
-    return JSON.parse(body.toString('utf8')) as unknown;
-  } catch {
-    sendError(response, 400, 'BAD_REQUEST');
-    return undefined;
-  }
-}
-
-function authorize(
-  app: Application,
-  request: IncomingMessage,
-  _fullPath: string,
-  _body: Buffer,
-): boolean {
-  return matchesRoom(app.identity.room, request.headers);
+function sourceId(req: FastifyRequest) {
+  return String(req.headers['x-lanfly-id'] ?? '');
 }
 
 async function handleIncomingUpload(
@@ -362,26 +223,4 @@ async function handleIncomingUpload(
   } finally {
     app.transfers.clearCancel(transferId);
   }
-}
-
-function desktopStatus(code: string): number {
-  if (
-    code === ErrorCodes.DESKTOP_UNAUTHORIZED ||
-    code === ErrorCodes.DESKTOP_TOKEN_INVALID ||
-    code === ErrorCodes.DESKTOP_PEER_MISMATCH
-  )
-    return 403;
-  if (code === ErrorCodes.DESKTOP_NOT_FOUND) return 404;
-  if (code === ErrorCodes.DESKTOP_BUSY || code === ErrorCodes.DESKTOP_STATE) return 409;
-  return 400;
-}
-
-function sendPeerError(response: ServerResponse, error: unknown): void {
-  if (isActionFailure(error)) {
-    const status = error.code === ErrorCodes.TRANSFER_DUPLICATE ? 409 : 400;
-    sendError(response, status, error.code);
-    return;
-  }
-  logger.error(error);
-  sendError(response, 500, ErrorCodes.INTERNAL_ERROR);
 }

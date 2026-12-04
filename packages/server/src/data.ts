@@ -34,17 +34,21 @@ export class DataStore {
   }
 
   async set(key: string, value: unknown): Promise<void> {
-    const previous = this.#data;
-    this.#data = { ...previous, [key]: value };
-    const content = JSON.stringify(this.#data, null, 2) + '\n';
+    await this.update(key, () => value);
+  }
+
+  async update(key: string, change: (previous: unknown) => unknown): Promise<void> {
     const next = this.#writes
       .catch(() => {})
       .then(async () => {
+        const nextData = { ...this.#data, [key]: change(this.#data[key]) };
+        const content = JSON.stringify(nextData, null, 2) + '\n';
         await mkdir(path.dirname(this.file), { recursive: true, mode: 0o700 });
         const temporary = `${this.file}.${randomUUID()}.tmp`;
         try {
           await writeFile(temporary, content, { mode: 0o600, flag: 'wx' });
           await rename(temporary, this.file);
+          this.#data = nextData;
         } finally {
           await rm(temporary, { force: true });
         }

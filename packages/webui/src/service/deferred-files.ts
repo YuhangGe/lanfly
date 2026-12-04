@@ -21,7 +21,7 @@ export class DeferredFiles {
     if (this.#uploads.has(request.sessionId)) return;
     const held = this.#files.get(request.transferId);
     if (!held) {
-      // SSE may arrive before the offer RPC returns. Other tabs of this device ignore the request.
+      // SSE may arrive before the offer request returns. Other tabs of this device ignore the request.
       if (!this.#requests.has(request.sessionId))
         this.#requests.set(request.sessionId, {
           request,

@@ -41,7 +41,13 @@ export async function loadServerConfig(
   const saved = storage.get('roomId');
   const selected = input.roomId === undefined ? saved : input.roomId;
   if (selected !== undefined && typeof selected !== 'string') throw new Error('ROOM_ID_INVALID');
+  const storedName = storage.get('name');
   const config = createServerConfig({ ...input, roomId: selected });
+  if (input.name !== undefined) {
+    if (storedName !== config.name) await storage.set('name', config.name);
+  } else if (typeof storedName === 'string' && storedName.trim()) {
+    config.name = storedName;
+  }
   if (saved !== config.roomId) await storage.set('roomId', config.roomId);
   return config;
 }

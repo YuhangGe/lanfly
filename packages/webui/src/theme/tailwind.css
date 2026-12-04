@@ -177,6 +177,12 @@ select:not([multiple]):not([size]) {
   animation: lanfly-pulse 1.1s ease-in-out infinite;
 }
 
+@media (prefers-reduced-motion: no-preference) {
+  .desktop-control-indicator {
+    animation: lanfly-pulse 2s ease-in-out infinite;
+  }
+}
+
 .dialog:not([open]) {
   display: none;
 }
@@ -190,6 +196,7 @@ select:not([multiple]):not([size]) {
   position: relative;
   width: 100vw;
   height: 100dvh;
+  overflow-y: auto;
   gap: 0;
   padding: 0;
   background: black;
@@ -214,13 +221,12 @@ select:not([multiple]):not([size]) {
 }
 
 .desktop-session-view:fullscreen .desktop-view-toolbar {
-  width: 148px;
+  display: grid;
+  grid-template-columns: max-content 14px;
+  column-gap: 12px;
+  align-items: start;
   max-width: calc(100vw - 24px);
-  max-height: calc(100dvh - 24px);
-  flex-direction: column;
-  flex-wrap: nowrap;
-  overflow-y: auto;
-  padding: 8px;
+  padding: 10px;
   border: 1px solid rgb(255 255 255 / 18%);
   border-radius: 10px;
   background: rgb(25 25 28 / 92%);
@@ -233,24 +239,79 @@ select:not([multiple]):not([size]) {
     visibility 150ms;
 }
 
-.desktop-session-view:fullscreen .desktop-view-status,
 .desktop-session-view:fullscreen .desktop-view-actions {
+  grid-area: 1 / 1;
   flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
   flex-wrap: nowrap;
   max-width: 100%;
 }
 
+.desktop-session-view:fullscreen .desktop-zoom-trigger {
+  width: 32px;
+  justify-content: center;
+}
+
+.desktop-session-view:fullscreen .desktop-zoom-chevron {
+  display: none;
+}
+
+.desktop-session-view:fullscreen .desktop-zoom-options {
+  inset: 0 calc(100% + 16px) auto auto;
+  margin: 0;
+}
+
+/* Keep the flyout open while the pointer crosses the gap from the trigger. */
+.desktop-session-view:fullscreen .desktop-zoom-options::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 100%;
+  width: 17px;
+  height: 100%;
+}
+
+.desktop-session-view:fullscreen .desktop-view-status {
+  grid-area: 1 / 2;
+  align-self: stretch;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 8px;
+  contain: size;
+}
+
+.desktop-session-view:fullscreen .desktop-view-status > span {
+  width: 4px;
+  height: 4px;
+}
+
 .desktop-session-view:fullscreen .desktop-view-status strong {
-  max-width: 100%;
+  min-height: 0;
+  writing-mode: vertical-rl;
+  text-orientation: mixed;
+  color: var(--ui-neutral-100);
+  font-weight: 500;
   font-size: 11px;
+  line-height: 14px;
+}
+
+.desktop-stop-button {
+  color: #d68181;
+  background-color: transparent;
+}
+
+.desktop-stop-button:enabled:hover {
+  color: white;
+  background-color: var(--ui-red-30);
 }
 
 .desktop-session-view:fullscreen .desktop-tools-hint {
   position: absolute;
   top: 0;
   right: 0;
-  width: 22px;
-  height: 36px;
+  width: 28px;
+  height: 28px;
   border: 1px solid rgb(255 255 255 / 18%);
   border-radius: 7px;
   background: rgb(25 25 28 / 78%);

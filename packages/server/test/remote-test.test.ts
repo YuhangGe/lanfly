@@ -6,24 +6,28 @@ import path from 'node:path';
 
 import { createRemoteTestServer } from '../../../script/remote-test';
 
-const token = 'test-token-0123456789';
+const cliHeaders = { 'x-lanfly-remote-test': '1', 'content-type': 'application/json' };
 const cleanup: Array<() => Promise<void>> = [];
 afterEach(async () => {
   for (const close of cleanup.splice(0).reverse()) await close();
 });
 
-async function receiver() {
+async function receiver(controller = '127.0.0.1') {
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'lanfly-remote-test-')));
   cleanup.push(() => rm(root, { recursive: true, force: true }));
-  const service = await createRemoteTestServer({ root, token, host: '127.0.0.1', port: 0 });
+  const service = await createRemoteTestServer({ root, controller, host: '127.0.0.1', port: 0 });
   cleanup.push(() => service.close());
   const address = service.server.address();
   if (!address || typeof address === 'string') throw new Error('No receiver port');
   const base = `http://127.0.0.1:${address.port}`;
-  const request = (endpoint: string, value?: unknown, authorization = `Bearer ${token}`) =>
+  const request = (
+    endpoint: string,
+    value?: unknown,
+    headers: Record<string, string> = cliHeaders,
+  ) =>
     fetch(base + endpoint, {
       method: value === undefined ? 'GET' : 'POST',
-      headers: { authorization, 'content-type': 'application/json' },
+      headers,
       body: value === undefined ? undefined : JSON.stringify(value),
     });
   const submit = async (value: unknown) => {
@@ -48,7 +52,7 @@ async function receiver() {
     }
     throw new Error('Job did not complete');
   };
-  return { root, request, submit, done };
+  return { root, request, submit, done, service };
 }
 
 function file(relative: string, content: string) {
@@ -61,14 +65,38 @@ function file(relative: string, content: string) {
 }
 
 describe('development remote test receiver', () => {
-  it('requires the bearer token for both status and execution', async () => {
+  it('accepts the configured controller and rejects other addresses and browser requests', async () => {
     const r = await receiver();
-    expect((await r.request('/health', undefined, '')).status).toBe(401);
-    expect(
-      (await r.request('/jobs', { source: 'console.log("bad")' }, 'Bearer wrong')).status,
-    ).toBe(401);
     expect((await r.request('/health')).status).toBe(200);
+    expect((await r.request('/jobs', {}, {})).status).toBe(403);
+    expect(
+      (await r.request('/stop', {}, { ...cliHeaders, origin: 'http://example.com' })).status,
+    ).toBe(403);
     expect((await r.request('/jobs', { source: '', timeoutMs: 0 })).status).toBe(400);
+    const other = await receiver('192.0.2.10');
+    for (const endpoint of ['/health', '/jobs', '/files', '/stop']) {
+      expect(
+        (
+          await other.request(endpoint, endpoint === '/health' ? undefined : {}, {
+            ...cliHeaders,
+            'x-forwarded-for': '192.0.2.10',
+          })
+        ).status,
+      ).toBe(403);
+    }
+  });
+
+  it('stops the receiver, cancels its running job and saves the result', async () => {
+    const r = await receiver();
+    const id = await r.submit({ source: 'setInterval(() => {}, 100);' });
+    expect((await r.request('/stop', {})).status).toBe(200);
+    await r.service.close();
+    expect(r.service.server.listening).toBe(false);
+    const result = JSON.parse(
+      await readFile(path.join(r.root, '.tmp/remote-test/jobs', id, 'result.json'), 'utf8'),
+    );
+    expect(result.cancelled).toBe(true);
+    expect(result.state).toBe('done');
   });
 
   it('executes successive updated scripts in the repo and returns artifacts', async () => {
@@ -158,7 +186,7 @@ describe('development remote test receiver', () => {
     await r.done(id);
     const restarted = await createRemoteTestServer({
       root: r.root,
-      token,
+      controller: '127.0.0.1',
       host: '127.0.0.1',
       port: 0,
     });
@@ -166,7 +194,7 @@ describe('development remote test receiver', () => {
     const address = restarted.server.address();
     if (!address || typeof address === 'string') throw new Error('No receiver port');
     const response = await fetch(`http://127.0.0.1:${address.port}/jobs/${id}`, {
-      headers: { authorization: `Bearer ${token}` },
+      headers: cliHeaders,
     });
     expect(response.status).toBe(200);
     expect(((await response.json()) as { stdout: string }).stdout).toContain('persisted');

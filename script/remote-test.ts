@@ -1,7 +1,8 @@
 import { spawn, type ChildProcess } from 'node:child_process';
-import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { lstat, mkdir, readFile, readdir, rename, writeFile } from 'node:fs/promises';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
+import { BlockList, isIP } from 'node:net';
 import { networkInterfaces } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -141,19 +142,24 @@ function jobInput(value: Record<string, unknown>): JobInput {
 /** Development-only remote execution. Kept outside the application's HTTP server. */
 export async function createRemoteTestServer(options: {
   root: string;
-  token: string;
+  controller: string;
   host?: string;
   port?: number;
   log?: (message: string) => void;
 }) {
   const root = path.resolve(options.root);
-  if (options.token.length < 16) throw new Error('Token must contain at least 16 characters');
+  const family = isIP(options.controller);
+  if (!family || ['::', '0.0.0.0'].includes(options.controller))
+    throw new Error('Expected a single controller IP address');
+  const controllers = new BlockList();
+  controllers.addAddress(options.controller, family === 6 ? 'ipv6' : 'ipv4');
   const directory = path.join(root, '.tmp/remote-test');
   await mkdir(directory, { recursive: true });
   const jobs = new Map<string, Job>();
   let active: { job: Job; child?: ChildProcess; stop: () => void } | undefined;
   let syncing = false;
-  const expected = Buffer.from(`Bearer ${options.token}`);
+  let closing: Promise<void> | undefined;
+  let jobCompletion = Promise.resolve();
 
   async function run(job: Job, input: JobInput): Promise<void> {
     const folder = path.join(directory, 'jobs', job.id);
@@ -244,10 +250,21 @@ export async function createRemoteTestServer(options: {
 
   const server = http.createServer((request, response) => {
     void (async () => {
-      const actual = Buffer.from(request.headers.authorization ?? '');
-      if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) {
-        throw new HttpError(401, 'Invalid bearer token');
-      }
+      const address = request.socket.remoteAddress;
+      if (!address || !controllers.check(address, isIP(address) === 6 ? 'ipv6' : 'ipv4'))
+        throw new HttpError(403, 'Unknown controller address');
+      // The CLI uses the numeric address advertised by serve. A browser-controlled DNS name
+      // must never become a same-origin endpoint on the controller through DNS rebinding.
+      const host = request.headers.host ?? '';
+      if (!/^(?:\[[a-fA-F0-9:.]+\]|[0-9.]+)(?::[0-9]+)?$/.test(host))
+        throw new HttpError(403, 'Use the receiver IP address');
+      if (
+        request.headers['x-lanfly-remote-test'] !== '1' ||
+        request.headers.origin !== undefined ||
+        request.headers['sec-fetch-site'] !== undefined
+      )
+        throw new HttpError(403, 'Expected a remote-test CLI request');
+      if (closing) throw new HttpError(503, 'Receiver is stopping');
       const pathname = new URL(request.url ?? '/', 'http://localhost').pathname;
       if (request.method === 'GET' && pathname === '/health') {
         return json(response, 200, {
@@ -258,8 +275,15 @@ export async function createRemoteTestServer(options: {
           busy: !!active || syncing,
         });
       }
+      if (request.method === 'POST' && pathname === '/stop') {
+        response.setHeader('connection', 'close');
+        json(response, 200, { stopping: true });
+        void close();
+        return;
+      }
       if (request.method === 'POST' && pathname === '/jobs') {
         const input = jobInput(await body(request));
+        if (closing) throw new HttpError(503, 'Receiver is stopping');
         if (active || syncing) throw new HttpError(409, 'Another job or source upload is running');
         const job: Job = {
           id: randomUUID(),
@@ -280,7 +304,7 @@ export async function createRemoteTestServer(options: {
         options.log?.(
           `[remote-test] start ${job.id} runtime=${input.runtime} timeout=${input.timeoutMs}ms`,
         );
-        void run(job, input);
+        jobCompletion = run(job, input);
         return json(response, 202, { id: job.id });
       }
       const match = /^\/jobs\/([a-f0-9-]+)(?:\/(cancel|artifacts)(?:\/([^/]+))?)?$/.exec(pathname);
@@ -319,6 +343,7 @@ export async function createRemoteTestServer(options: {
         const value = await body(request);
         if (!Array.isArray(value.files) || !value.files.length || value.files.length > 100)
           throw new HttpError(400, 'Expected 1..100 source files');
+        if (closing) throw new HttpError(503, 'Receiver is stopping');
         if (active || syncing) throw new HttpError(409, 'Another job or source upload is running');
         syncing = true;
         try {
@@ -393,33 +418,27 @@ export async function createRemoteTestServer(options: {
     server.once('error', reject);
     server.listen(options.port ?? 8098, options.host ?? '0.0.0.0', resolve);
   });
-  return {
-    server,
-    async close() {
-      const job = active?.job;
-      if (active) {
-        active.job.cancelled = true;
-        active.stop();
-      }
-      server.closeIdleConnections?.();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-      const until = Date.now() + 5_000;
-      while (job?.state === 'running' && Date.now() < until) {
-        await new Promise((resolve) => setTimeout(resolve, 20));
-      }
-    },
-  };
+  function close(): Promise<void> {
+    if (closing) return closing;
+    if (active) {
+      active.job.cancelled = true;
+      active.stop();
+    }
+    const listenerClosed = new Promise<void>((resolve) => server.close(() => resolve()));
+    server.closeIdleConnections?.();
+    closing = Promise.all([listenerClosed, jobCompletion]).then(() => undefined);
+    return closing;
+  }
+  return { server, close };
 }
 
 async function remote(endpoint: string, value?: unknown): Promise<Response> {
   const url = process.env.LANFLY_REMOTE_URL;
-  const token = process.env.LANFLY_REMOTE_TOKEN;
-  if (!url || !token)
-    throw new Error('Set LANFLY_REMOTE_URL and LANFLY_REMOTE_TOKEN from the receiver output');
+  if (!url) throw new Error('Set LANFLY_REMOTE_URL from the receiver output');
   const response = await fetch(new URL(endpoint, url), {
     method: value === undefined ? 'GET' : 'POST',
     headers: {
-      authorization: `Bearer ${token}`,
+      'x-lanfly-remote-test': '1',
       ...(value === undefined ? {} : { 'content-type': 'application/json' }),
     },
     body: value === undefined ? undefined : JSON.stringify(value),
@@ -448,33 +467,46 @@ async function download(job: Job): Promise<void> {
 async function main(): Promise<void> {
   const [command, ...args] = process.argv.slice(2);
   if (command === 'serve') {
-    const tokenFile = path.join(ROOT, '.tmp/remote-test/token');
-    await mkdir(path.dirname(tokenFile), { recursive: true });
-    let token =
-      process.env.LANFLY_REMOTE_TOKEN ?? (await readFile(tokenFile, 'utf8').catch(() => ''));
-    if (!token.trim()) token = randomBytes(24).toString('hex');
-    token = token.trim();
-    await writeFile(tokenFile, token, { mode: 0o600 });
+    if (args.length > 1) throw new Error('Usage: pnpm remote-test serve [CONTROLLER_IP]');
+    const controllerFile = path.join(ROOT, '.tmp/remote-test/controller-ip');
+    const controller =
+      args[0] ??
+      (
+        await readFile(controllerFile, 'utf8').catch((error: NodeJS.ErrnoException) => {
+          if (error.code !== 'ENOENT') throw error;
+          throw new Error('首次启动请指定主控 IP：pnpm remote-test serve <主控IP>');
+        })
+      ).trim();
     const port = Number(process.env.LANFLY_REMOTE_PORT ?? '8098');
     const receiver = await createRemoteTestServer({
       root: ROOT,
-      token,
+      controller,
       port,
       host: process.env.LANFLY_REMOTE_HOST,
       log: console.log,
     });
+    if (args[0]) {
+      try {
+        await writeFile(controllerFile, controller + '\n', { mode: 0o600 });
+      } catch (error) {
+        await receiver.close();
+        throw error;
+      }
+    }
     const addresses = Object.values(networkInterfaces())
       .flat()
       .filter((address) => address?.family === 'IPv4' && !address.internal)
       .map((address) => address!.address);
-    const host = process.env.LANFLY_REMOTE_HOST;
-    const advertised = host && !['0.0.0.0', '::'].includes(host) ? [host] : addresses;
     const bound = receiver.server.address();
+    const host = bound && typeof bound !== 'string' ? bound.address : undefined;
+    const advertised = host && !['0.0.0.0', '::'].includes(host) ? [host] : addresses;
     const actualPort = bound && typeof bound !== 'string' ? bound.port : port;
-    console.log(`调试接收端已启动：${ROOT}\n仅用于当前用户权限下的远程脚本执行，结束时按 Ctrl+C。`);
+    console.log(
+      `调试接收端已启动：${ROOT}\n主控 IP：${controller}；结束时运行 pnpm remote-test stop 或按 Ctrl+C。`,
+    );
     for (const address of advertised.length ? advertised : ['127.0.0.1']) {
       console.log(
-        `LANFLY_REMOTE_URL=http://${address.includes(':') ? `[${address}]` : address}:${actualPort} LANFLY_REMOTE_TOKEN=${token}`,
+        `LANFLY_REMOTE_URL=http://${address.includes(':') ? `[${address}]` : address}:${actualPort}`,
       );
     }
     let stopping = false;
@@ -485,6 +517,11 @@ async function main(): Promise<void> {
     };
     process.on('SIGINT', stop);
     process.on('SIGTERM', stop);
+    return;
+  }
+  if (command === 'stop') {
+    await remote('/stop', {});
+    console.log('接收端正在退出');
     return;
   }
   if (command === 'status') {
@@ -551,7 +588,7 @@ async function main(): Promise<void> {
     }
   }
   console.log(
-    'Usage: pnpm remote-test serve | status [JOB] | push FILE... | run SCRIPT [ARGS...] | cancel JOB | get JOB',
+    'Usage: pnpm remote-test serve [CONTROLLER_IP] | stop | status [JOB] | push FILE... | run SCRIPT [ARGS...] | cancel JOB | get JOB',
   );
 }
 

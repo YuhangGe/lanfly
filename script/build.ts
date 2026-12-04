@@ -56,7 +56,9 @@ await build({
   sourcemap: false,
   legalComments: 'none',
   logLevel: 'info',
-  banner: { js: '#!/usr/bin/env node' },
+  banner: {
+    js: '#!/usr/bin/env node\nimport { createRequire as createBundleRequire } from "node:module"; const require = createBundleRequire(import.meta.url);',
+  },
 });
 
 await cp(path.join(webui, 'dist'), path.join(dist, 'public'), { recursive: true });

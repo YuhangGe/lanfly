@@ -7,14 +7,25 @@ import {
   MAX_NAME_LENGTH,
   MAX_TEXT_LENGTH,
 } from './constants';
+import { stripControlChars } from './utils';
 
 const idSchema = z.string().min(1).max(64);
 const nameSchema = z.string().min(1).max(MAX_NAME_LENGTH);
 const versionSchema = z.string().min(1).max(32);
 
+export const hostNameInput = z.object({
+  name: z
+    .string()
+    .trim()
+    .min(1)
+    .max(MAX_NAME_LENGTH)
+    .refine((value) => stripControlChars(value) === value),
+});
+
 export const peerInfoSchema = z.object({
   id: idSchema,
   name: nameSchema,
+  nameRevision: z.number().int().nonnegative().optional(),
   port: z.number().int().min(1).max(65535),
   version: versionSchema,
   roomId: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/),

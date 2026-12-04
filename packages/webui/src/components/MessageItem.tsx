@@ -3,7 +3,7 @@ import { t } from 'jinge';
 
 import type { UiMessage } from '../types';
 
-import { ActionError } from '../service/action';
+import { ApiError } from '../service/http';
 import Button from './Button';
 
 const ARCHIVE = ['zip', 'rar', '7z', 'tar', 'gz', 'bz2', 'xz'];
@@ -39,7 +39,7 @@ function percent(transfer: TransferView | undefined): number {
 }
 
 function errorLabel(code: string): string {
-  return new ActionError({ code }).message;
+  return new ApiError({ code }).message;
 }
 
 function transferLabel(transfer: TransferView | undefined): string {

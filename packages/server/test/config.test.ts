@@ -1,3 +1,4 @@
+import { normalizeDeviceName } from '@lanfly/common';
 import { afterEach, describe, expect, it } from 'bun:test';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
@@ -17,6 +18,15 @@ afterEach(async () => {
 });
 
 describe('persistent Room ID', () => {
+  it('uses --name, saved name, and hostname in order', async () => {
+    const dir = await directory();
+    const load = (name?: string) => loadServerConfig({ name }, new DataStore(dir));
+    expect((await load()).name).toBe(normalizeDeviceName(os.hostname()));
+    await load('First');
+    expect((await load()).name).toBe('First');
+    await load('Override');
+    expect((await load()).name).toBe('Override');
+  });
   it('generates once and uses the saved room on subsequent startups', async () => {
     const dir = await directory();
     const first = await loadServerConfig({}, new DataStore(dir));

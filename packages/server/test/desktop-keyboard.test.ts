@@ -156,7 +156,7 @@ describe('focused native desktop keyboard', () => {
     ]);
   });
 
-  it('returns keyboard ownership to the page after an RPC failure', async () => {
+  it('returns keyboard ownership to the page after an HTTP request failure', async () => {
     const received: DesktopKeyboardEvent[] = [];
     let stopped = false;
     const keyboard = new NativeDesktopKeyboard(

@@ -1,146 +1,145 @@
+import type { FastifyInstance } from 'fastify';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 
-import { JSON_BODY_LIMIT, LOCAL_RPC_PREFIX, LOCAL_UPLOAD_PREFIX, SSE_PATH } from '@lanfly/common';
+import {
+  connectPeerInput,
+  forgetPeerInput,
+  hostNameInput,
+  retryMessageInput,
+  sendFileInput,
+  sendMessageInput,
+  transferIdInput,
+  inputSettingsSchema,
+  inputConnectSchema,
+  desktopRequestInput,
+  desktopDisplayInput,
+  desktopAcceptInput,
+  desktopRejectInput,
+  desktopOfferInput,
+  desktopIceInput,
+  desktopBitrateInput,
+  desktopKeyboardInput,
+} from '@lanfly/common';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { parse, stringify } from 'superjson';
 
 import type { Application } from '../app';
 
-import { actions, type ActionName } from '../actions';
-import { ErrorCodes, isActionFailure } from '../core/errors';
-import { HttpError, isTrustedLocalRequest, readBody, sendError, sendJson } from '../core/http';
+import { ErrorCodes, throwActionError } from '../core/errors';
+import { HttpError, isTrustedLocalRequest, sendError, sendJson, streamUploads } from '../core/http';
 import { logger } from '../logger';
 
-export async function handleLocalRequest(
-  app: Application,
-  request: IncomingMessage,
-  response: ServerResponse,
-  pathname: string,
-): Promise<void> {
-  if (!isTrustedLocalRequest(request)) {
-    sendError(response, 403, 'FORBIDDEN');
-    return;
-  }
-
-  if (pathname === SSE_PATH) {
-    if (request.method !== 'GET') {
-      sendError(response, 405, 'METHOD_NOT_ALLOWED');
-      return;
-    }
-    const fast = new URL(request.url ?? '/', 'http://localhost').searchParams.get('client') === '2';
-    app.events.add(response, fast);
-    return;
-  }
-
-  if (pathname.startsWith(LOCAL_UPLOAD_PREFIX)) {
-    await handleLocalUpload(app, request, response, pathname.slice(LOCAL_UPLOAD_PREFIX.length));
-    return;
-  }
-
-  if (pathname.startsWith(LOCAL_RPC_PREFIX)) {
-    await handleRpc(app, request, response, pathname.slice(LOCAL_RPC_PREFIX.length));
-    return;
-  }
-
-  sendError(response, 404, 'NOT_FOUND');
-}
-
-async function handleRpc(
-  app: Application,
-  request: IncomingMessage,
-  response: ServerResponse,
-  rawName: string,
-): Promise<void> {
-  if (request.method !== 'POST') {
-    sendError(response, 405, 'METHOD_NOT_ALLOWED');
-    return;
-  }
-  let actionName: string;
-  try {
-    actionName = decodeURIComponent(rawName);
-  } catch {
-    sendError(response, 400, 'BAD_REQUEST');
-    return;
-  }
-  const action = actions[actionName as ActionName];
-  if (!action) {
-    sendError(response, 404, 'NOT_FOUND');
-    return;
-  }
-
-  let body: Buffer;
-  try {
-    body = await readBody(request, JSON_BODY_LIMIT);
-  } catch (error) {
-    sendError(response, error instanceof HttpError ? error.status : 400, 'BAD_REQUEST');
-    return;
-  }
-
-  let input: unknown;
-  if (action.input) {
-    if (!body.length) {
-      sendError(response, 400, ErrorCodes.INVALID_INPUT);
-      return;
-    }
-    let decoded: unknown;
-    try {
-      decoded = parse(body.toString('utf8'));
-    } catch {
-      sendError(response, 400, 'BAD_REQUEST');
-      return;
-    }
-    const parsed = action.input.safeParse(decoded);
-    if (!parsed.success) {
-      sendError(response, 400, ErrorCodes.INVALID_INPUT);
-      return;
-    }
-    input = parsed.data;
-  }
-
-  try {
-    const result = await action.fn({ app, request, response }, input);
-    sendSuperJson(response, 200, [null, result]);
-  } catch (error) {
-    if (isActionFailure(error)) {
-      sendSuperJson(response, 200, [{ code: error.code }]);
-      return;
-    }
-    logger.error(error);
-    sendSuperJson(response, 500, [{ code: ErrorCodes.INTERNAL_ERROR }]);
-  }
-}
-
-function sendSuperJson(response: ServerResponse, status: number, data: unknown): void {
-  if (response.writableEnded) return;
-  const body = stringify(data);
-  response.writeHead(status, {
-    'content-type': 'application/json; charset=utf-8',
-    'content-length': Buffer.byteLength(body),
-    'cache-control': 'no-store',
+export function localRoutes(server: FastifyInstance, app: Application) {
+  server.addHook('onRequest', async (request) => {
+    if (!isTrustedLocalRequest(request.raw)) throw new HttpError(403, 'FORBIDDEN');
   });
-  response.end(body);
+  server.get<{ Querystring: { client?: string } }>('/events', (request, reply) => {
+    reply.hijack();
+    app.events.add(reply.raw, request.query.client === '2');
+  });
+  server.register(
+    async (api) => {
+      api.get('/state', async () => app.getState());
+      api.post('/messages', async (req) => app.sendMessage(sendMessageInput.parse(req.body)));
+      api.post('/messages/:messageId/retry', async (req) =>
+        app.retryMessage(retryMessageInput.parse(req.params)),
+      );
+      api.post('/peers', async (req) => app.connectPeer(connectPeerInput.parse(req.body)));
+      api.put('/peers/:peerId/name', async (req, reply) => {
+        const { peerId } = forgetPeerInput.parse(req.params);
+        const { name } = hostNameInput.parse(req.body);
+        await app.renameHost(peerId, name);
+        return reply.code(204).send();
+      });
+      api.delete('/peers/:peerId', async (req, reply) => {
+        app.forgetPeer(forgetPeerInput.parse(req.params));
+        return reply.code(204).send();
+      });
+      api.post('/transfers', async (req) => app.sendFile(sendFileInput.parse(req.body)));
+      api.delete(
+        '/transfers/:transferId',
+        async (req, reply) =>
+          app.cancelTransfer(transferIdInput.parse(req.params)) ?? reply.code(204).send(),
+      );
+      api.post('/downloads/open', async () => app.openDownloads());
+      api.get('/input/status', async () => app.input.status());
+      api.post('/input/refresh', async () => app.input.refresh());
+      api.post('/input/permissions', async () => app.input.permissions());
+      api.put('/input/settings', async (req) =>
+        app.input.configure(inputSettingsSchema.parse(req.body)),
+      );
+      api.post('/input/enable', async () => {
+        if (app.desktop.hasActive()) throwActionError('INPUT_BUSY');
+        return app.input.enable();
+      });
+      api.post('/input/disable', async () => app.input.disable());
+      api.post('/input/connection', async (req) => {
+        const { peerId, role, edge } = inputConnectSchema.parse(req.body);
+        if (app.desktop.hasActive()) throwActionError('INPUT_BUSY');
+        return app.input.connect(app.peerTarget(peerId), { role, edge });
+      });
+      api.delete('/input/connection', async () => app.input.forget());
+      api.get('/desktop/status', async () => app.desktop.status());
+      api.post('/desktop/permissions', async () => app.desktop.permissions());
+      api.get('/desktop/state', async () => app.desktop.state(app.identity.id));
+      api.get('/desktop/displays/:peerId', async (req) =>
+        app.desktop.displayModes(desktopDisplayInput.parse(req.params).peerId),
+      );
+      api.post('/desktop/sessions', async (req) =>
+        app.desktop.request(app.identity.id, desktopRequestInput.parse(req.body)),
+      );
+      api.post('/desktop/accept', async (req) => {
+        const { sessionId, control } = desktopAcceptInput.parse(req.body);
+        return app.desktop.accept(sessionId, control);
+      });
+      api.post('/desktop/reject', async (req, reply) => {
+        const { sessionId, reason } = desktopRejectInput.parse(req.body);
+        await app.desktop.reject(sessionId, reason);
+        return reply.code(204).send();
+      });
+      api.post('/desktop/offer', async (req) => {
+        const { sessionId, sdp } = desktopOfferInput.parse(req.body);
+        return app.desktop.offer(app.identity.id, sessionId, sdp);
+      });
+      api.post('/desktop/ice', async (req, reply) => {
+        const { sessionId, candidate } = desktopIceInput.parse(req.body);
+        await app.desktop.ice(app.identity.id, sessionId, candidate);
+        return reply.code(204).send();
+      });
+      api.post('/desktop/stop', async (req, reply) => {
+        const { sessionId, reason } = desktopRejectInput.parse(req.body);
+        await app.desktop.stopSession(app.identity.id, sessionId, reason);
+        return reply.code(204).send();
+      });
+      api.put('/desktop/bitrate', async (req, reply) => {
+        const { sessionId, bitrate } = desktopBitrateInput.parse(req.body);
+        await app.desktop.setBitrate(app.identity.id, sessionId, bitrate);
+        return reply.code(204).send();
+      });
+      api.post('/desktop/keyboard', async (req) =>
+        app.desktop.keyboard(app.identity.id, desktopKeyboardInput.parse(req.body)),
+      );
+      api.register(async (uploads) => {
+        streamUploads(uploads);
+        uploads.post<{ Params: { transferId: string } }>(
+          '/upload/:transferId',
+          async (req, reply) => {
+            await handleLocalUpload(app, req.raw, reply.raw, req.params.transferId);
+            reply.hijack();
+          },
+        );
+      });
+    },
+    { prefix: '/api/v1/local' },
+  );
 }
 
 async function handleLocalUpload(
   app: Application,
   request: IncomingMessage,
   response: ServerResponse,
-  rawId: string,
+  transferId: string,
 ): Promise<void> {
-  if (request.method !== 'POST') {
-    sendError(response, 405, 'METHOD_NOT_ALLOWED');
-    return;
-  }
-
-  let transferId: string;
-  try {
-    transferId = decodeURIComponent(rawId);
-  } catch {
-    sendError(response, 400, 'BAD_REQUEST');
-    return;
-  }
-
   if (app.network.outgoing.has(transferId)) {
     await app.network.upload(app.identity.id, transferId, request, response);
     return;

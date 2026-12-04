@@ -3,6 +3,8 @@ export interface PeerInfo {
   id: string;
   name: string;
   port: number;
+  /** Monotonic within one host process; older announcements cannot undo a rename. */
+  nameRevision?: number;
   version: string;
   /** 原生主机组网 ID，仅隔离连接，不加密数据。 */
   roomId: string;
@@ -98,9 +100,3 @@ export interface FileUploadRequest {
   sessionId: string;
   uploadUrl: string;
 }
-
-export interface ActionResultError {
-  code: string | number;
-}
-
-export type ActionResult<T> = [ActionResultError | null, T?];

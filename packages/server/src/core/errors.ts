@@ -1,22 +1,15 @@
-const ACTION_ERROR = Symbol('lanfly-action-error');
-
-export interface ActionFailure {
-  code: string;
+class ServiceError extends Error {
+  constructor(readonly code: string) {
+    super(code);
+  }
 }
 
 export function throwActionError(code: string): never {
-  throw {
-    [ACTION_ERROR]: true,
-    code,
-  };
+  throw new ServiceError(code);
 }
 
-export function isActionFailure(error: unknown): error is ActionFailure {
-  return (
-    typeof error === 'object' &&
-    error !== null &&
-    (error as Record<symbol, boolean>)[ACTION_ERROR] === true
-  );
+export function isActionFailure(error: unknown): error is ServiceError {
+  return error instanceof ServiceError;
 }
 
 export function errorCode(error: unknown, fallback = 'INTERNAL_ERROR'): string {

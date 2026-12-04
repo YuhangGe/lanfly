@@ -1,6 +1,6 @@
 import { t } from 'jinge';
 
-import { registerErrorMessages } from './action';
+import { registerErrorMessages } from './http';
 
 export function registerErrors() {
   registerErrorMessages({

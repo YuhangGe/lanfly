@@ -19,7 +19,9 @@ const options: BuildOptions = {
   sourcemap: true,
   legalComments: 'none',
   logLevel: 'info',
-  banner: { js: '#!/usr/bin/env node' },
+  banner: {
+    js: '#!/usr/bin/env node\nimport { createRequire as createBundleRequire } from "node:module"; const require = createBundleRequire(import.meta.url);',
+  },
 };
 
 let child: ChildProcess | undefined;

@@ -33,7 +33,8 @@ function primaryIPv4(): string {
 
 export class Identity {
   readonly id = randomUUID();
-  readonly name: string;
+  name: string;
+  nameRevision = 0;
   readonly version = VERSION;
   readonly downloadsDir: string;
   readonly room: Room;
@@ -55,6 +56,7 @@ export class Identity {
     return {
       id: this.id,
       name: this.name,
+      nameRevision: this.nameRevision,
       port: this.port,
       version: this.version,
       roomId: this.roomId,

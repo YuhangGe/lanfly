@@ -1,5 +1,4 @@
 import { t } from 'jinge';
-import { stringify } from 'superjson';
 
 export const browserMode = !['127.0.0.1', 'localhost', '[::1]', '::1'].includes(location.hostname);
 export const eventPath = `${browserMode ? '/api/v1/browser/events' : '/events'}?client=2`;
@@ -59,10 +58,10 @@ export async function joinBrowser(name: string): Promise<void> {
 }
 
 export async function renameBrowser(name: string): Promise<void> {
-  const response = await fetch('/api/v1/browser/rpc/browserRename', {
-    method: 'POST',
+  const response = await fetch('/api/v1/browser/profile', {
+    method: 'PATCH',
     headers: { 'content-type': 'application/json' },
-    body: stringify({ name }),
+    body: JSON.stringify({ name }),
   });
   if (!response.ok) throw new Error(t('修改名称失败'));
   remember('lanfly.browser.name', name);

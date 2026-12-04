@@ -1,5 +1,7 @@
 import type { InputEdge, InputStatus, PeerView } from '@lanfly/common';
 
+import { onMount, t, vm } from 'jinge';
+
 import {
   inputConnect,
   inputDisable,
@@ -7,10 +9,8 @@ import {
   inputPermissions,
   inputRefresh,
   inputStatus,
-} from '@server';
-import { onMount, t, vm } from 'jinge';
-
-import { ActionError } from '../service/action';
+} from '../service/api';
+import { ApiError } from '../service/http';
 import Button from './Button';
 import Dialog from './Dialog';
 
@@ -41,7 +41,7 @@ function phaseLabel(phase: InputStatus['phase']) {
 const fieldClass =
   'rounded-control border border-neutral-60 bg-neutral-40 px-2.5 py-2 text-[12px] text-neutral-110 outline-none focus:border-blue-40 disabled:opacity-50';
 function statusError(code: string) {
-  return new ActionError({ code }).message;
+  return new ApiError({ code }).message;
 }
 export default function InputSharingDialog(props: {
   peers: PeerView[];
@@ -64,7 +64,7 @@ export default function InputSharingDialog(props: {
     const [error, status] = await inputStatus({ toastError: false });
     if (!mounted || version !== sequence) return;
     if (error) {
-      model.error = new ActionError(error).message;
+      model.error = new ApiError(error).message;
       model.loading = false;
       return;
     }
@@ -88,7 +88,7 @@ export default function InputSharingDialog(props: {
     try {
       const [error, status] = await action();
       if (!mounted) return;
-      if (error) model.error = new ActionError(error).message;
+      if (error) model.error = new ApiError(error).message;
       else if (status) {
         model.status = status;
         model.role = status.settings.role;

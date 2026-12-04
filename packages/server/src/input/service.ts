@@ -52,7 +52,7 @@ export class InputService {
   #deadline = 0;
 
   constructor(
-    private readonly name: string,
+    public name: string,
     private readonly events: EventHub,
     options: { roomId: string; store?: InputStore; native?: NativeInput; supported?: boolean },
   ) {

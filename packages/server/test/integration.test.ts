@@ -14,7 +14,6 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { parse, stringify } from 'superjson';
 
 import { InputStore } from '../src/input/store';
 
@@ -28,7 +27,7 @@ interface Instance {
   logs: string[];
 }
 
-interface RpcResult<T> {
+interface HttpResult<T> {
   error?: string;
   data?: T;
 }
@@ -37,7 +36,7 @@ const instances: Instance[] = [];
 const dirs: string[] = [];
 
 async function startInstance(options: {
-  name: string;
+  name?: string;
   roomId?: string;
   omitRoomId?: boolean;
   out: string;
@@ -47,7 +46,8 @@ async function startInstance(options: {
   cwd?: string;
   useCliConfig?: boolean;
 }): Promise<Instance> {
-  const args = [options.cli ?? CLI, '--no-open', '--name', options.name, '--out', options.out];
+  const args = [options.cli ?? CLI, '--no-open', '--out', options.out];
+  if (options.name !== undefined) args.push('--name', options.name);
   if (options.port !== undefined) args.push('--port', String(options.port));
   else args.push('--port', '0');
   if (!options.discovery) args.push('--no-discovery');
@@ -95,23 +95,23 @@ async function startInstance(options: {
   });
 }
 
-async function rpc<T>(instance: Instance, action: string, input?: unknown): Promise<RpcResult<T>> {
-  const body = input === undefined ? undefined : stringify(input);
-  const response = await fetch(`${instance.base}/__rpc/${action}`, {
-    method: 'POST',
-    body,
-    headers: body === undefined ? {} : { 'content-type': 'application/json' },
+async function request<T>(
+  instance: Instance,
+  method: string,
+  path: string,
+  input?: unknown,
+): Promise<HttpResult<T>> {
+  const response = await fetch(instance.base + '/api/v1/local' + path, {
+    method,
+    body: JSON.stringify(input),
+    headers: input === undefined ? {} : { 'content-type': 'application/json' },
   });
-  const text = await response.text();
-  if (response.status !== 200) {
-    throw new Error(`RPC ${action} 返回 ${response.status}: ${text}`);
-  }
-  const [failure, data] = parse<[{ code: string } | null, T?]>(text);
-  return failure ? { error: failure.code } : { data };
+  if (!response.ok) return (await response.json()) as { error: string };
+  return response.status === 204 ? {} : { data: (await response.json()) as T };
 }
 
 async function state(instance: Instance): Promise<AppState> {
-  const result = await rpc<AppState>(instance, 'appState');
+  const result = await request<AppState>(instance, 'GET', '/state');
   if (!result.data) throw new Error(`无法读取状态：${result.error}`);
   return result.data;
 }
@@ -130,8 +130,8 @@ async function waitFor<T>(
   throw new Error(`等待超时：${describe}`);
 }
 
-async function connect(from: Instance, to: Instance): Promise<RpcResult<PeerInfo>> {
-  return rpc<PeerInfo>(from, 'connectPeer', {
+async function connect(from: Instance, to: Instance): Promise<HttpResult<PeerInfo>> {
+  return request<PeerInfo>(from, 'POST', '/peers', {
     address: `127.0.0.1:${to.port}`,
   });
 }
@@ -147,10 +147,15 @@ async function sendFileTo(
     const current = await state(from);
     return current.peers.find((item) => item.name === peerName);
   });
-  const result = await rpc<{ transferId: string; uploadUrl: string }>(from, 'sendFile', {
-    peerId: peer.id,
-    file: { name, size: content.length, mime: 'text/plain' },
-  });
+  const result = await request<{ transferId: string; uploadUrl: string }>(
+    from,
+    'POST',
+    '/transfers',
+    {
+      peerId: peer.id,
+      file: { name, size: content.length, mime: 'text/plain' },
+    },
+  );
   if (result.error || !result.data) throw new Error(`创建传输失败：${result.error}`);
   const response = await fetch(`${from.base}${result.data.uploadUrl}`, {
     method: 'POST',
@@ -227,14 +232,65 @@ describe('双实例集成', () => {
       cwd,
       useCliConfig: true,
     });
-    const result = await rpc<{ targetName: string; enabled: boolean; settings: unknown }>(
+    const result = await request<{ targetName: string; enabled: boolean; settings: unknown }>(
       instance,
-      'inputStatus',
+      'GET',
+      '/input/status',
     );
     expect(result.data?.targetName).toBe('Saved configuration');
     expect(result.data?.settings).toEqual({ role: 'client', edge: 'left' });
     expect(result.data?.enabled).toBe(false);
     await expect(access(path.join(cwd, 'data.json'))).rejects.toHaveProperty('code', 'ENOENT');
+  });
+
+  it('renames on the owner and pushes its name to manual peers, including after restart', async () => {
+    const a = await startInstance({ name: 'Alpha', out: await newOutDir() });
+    const out = await newOutDir();
+    let b = await startInstance({ name: 'Beta', out });
+    const c = await startInstance({ name: 'Gamma', out: await newOutDir() });
+    await connect(a, b);
+    await connect(c, b);
+    const id = (await state(b)).self.id;
+    const rename = (instance: Instance, name: string) =>
+      request(instance, 'PUT', `/peers/${id}/name`, { name });
+
+    async function verifyName(name: string) {
+      expect((await state(b)).self.name).toBe(name);
+      expect(JSON.parse(await readFile(path.join(out, 'config', 'data.json'), 'utf8')).name).toBe(
+        name,
+      );
+      await Promise.all(
+        [a, c].map((instance) =>
+          waitFor('peer name notification', async () =>
+            (await state(instance)).peers.find((p) => p.id === id && p.name === name),
+          ),
+        ),
+      );
+    }
+    expect((await rename(a, 'Studio')).error).toBeUndefined();
+    await verifyName('Studio');
+    expect((await state(a)).self.name).toBe('Alpha');
+    expect((await rename(b, 'Office Mac')).error).toBeUndefined();
+    await verifyName('Office Mac');
+
+    const stale = await fetch(b.base + '/api/v1/peer/hosts/wrong-id/name', {
+      method: 'PUT',
+      headers: {
+        'content-type': 'application/json',
+        'x-lanfly-room': '123456',
+        'x-lanfly-id': (await state(a)).self.id,
+      },
+      body: JSON.stringify({ name: 'Wrong' }),
+    });
+    expect(stale.status).toBe(404);
+    expect((await rename(b, ' ')).error).toBeDefined();
+    const stopped = new Promise((resolve) => b.process.once('exit', resolve));
+    b.process.kill('SIGTERM');
+    await stopped;
+    b = await startInstance({ out });
+    expect((await state(b)).self.name).toBe('Office Mac');
+    await connect(c, b);
+    expect((await state(c)).peers.some((p) => p.id !== id && p.name === 'Office Mac')).toBe(true);
   });
 
   it('手动连接后可以互发消息和文件，重名自动加序号', async () => {
@@ -266,7 +322,7 @@ describe('双实例集成', () => {
     });
 
     const message = '集成测试消息\n第二行';
-    const sent = await rpc<ChatMessage>(a, 'sendMessage', {
+    const sent = await request<ChatMessage>(a, 'POST', '/messages', {
       peerId: aPeers.id,
       text: message,
     });
@@ -378,22 +434,24 @@ describe('双实例集成', () => {
       const current = await state(a);
       return current.peers.find((peer) => peer.name === 'DeskB');
     });
-    const localStatus = await rpc<DesktopStatus>(a, 'desktopStatus');
-    const remoteStatus = await rpc<DesktopStatus>(b, 'desktopStatus');
+    const localStatus = await request<DesktopStatus>(a, 'GET', '/desktop/status');
+    const remoteStatus = await request<DesktopStatus>(b, 'GET', '/desktop/status');
     const missingPermission =
       desktopPermissionError(localStatus.data, 'controller') ??
       desktopPermissionError(remoteStatus.data, 'controlled');
-    const requested = await rpc<DesktopSessionView>(a, 'desktopRequest', {
+    const requested = await request<DesktopSessionView>(a, 'POST', '/desktop/sessions', {
       peerId: target.id,
       bitrate: 32_000_000,
     });
     if (missingPermission) {
       expect(requested.error).toBe(missingPermission);
       expect(
-        (await rpc<{ sessions: DesktopSessionView[] }>(a, 'desktopState')).data?.sessions,
+        (await request<{ sessions: DesktopSessionView[] }>(a, 'GET', '/desktop/state')).data
+          ?.sessions,
       ).toEqual([]);
       expect(
-        (await rpc<{ sessions: DesktopSessionView[] }>(b, 'desktopState')).data?.sessions,
+        (await request<{ sessions: DesktopSessionView[] }>(b, 'GET', '/desktop/state')).data
+          ?.sessions,
       ).toEqual([]);
     } else {
       expect(requested.error).toBeUndefined();
@@ -402,7 +460,11 @@ describe('双实例集成', () => {
       expect(requested.data?.controlRequested).toBe(true);
 
       const receiving = await waitFor('B 自动接受会话', async () => {
-        const current = await rpc<{ sessions: DesktopSessionView[] }>(b, 'desktopState');
+        const current = await request<{ sessions: DesktopSessionView[] }>(
+          b,
+          'GET',
+          '/desktop/state',
+        );
         return current.data?.sessions.find(
           (session) => session.sessionId === requested.data?.sessionId,
         );
@@ -411,7 +473,11 @@ describe('双实例集成', () => {
       expect(receiving.phase).toBe('accepted');
       expect(receiving.control).toBe(true);
 
-      const preferences = await rpc<{ bitrates: Record<string, number> }>(a, 'desktopState');
+      const preferences = await request<{ bitrates: Record<string, number> }>(
+        a,
+        'GET',
+        '/desktop/state',
+      );
       expect(preferences.data?.bitrates[target.name]).toBe(32_000_000);
       await waitFor('清晰度写入 data.json', async () => {
         try {
@@ -424,13 +490,17 @@ describe('双实例集成', () => {
         }
       });
 
-      const stopped = await rpc(a, 'desktopStop', {
+      const stopped = await request(a, 'POST', '/desktop/stop', {
         sessionId: requested.data!.sessionId,
         reason: 'CANCELED',
       });
       expect(stopped.error).toBeUndefined();
       await waitFor('发起方停止后 B 清除会话', async () => {
-        const current = await rpc<{ sessions: DesktopSessionView[] }>(b, 'desktopState');
+        const current = await request<{ sessions: DesktopSessionView[] }>(
+          b,
+          'GET',
+          '/desktop/state',
+        );
         return current.data?.sessions.length === 0 ? true : undefined;
       });
     }

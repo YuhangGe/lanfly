@@ -27,7 +27,7 @@ const HELP = `lanfly ${VERSION}
 ROOM ID 不指定时读取 data.json，首次随机生成 6 位数字并保存；指定时覆盖保存值。
 
 选项：
-  -n, --name <名称>     对外显示的设备名称，默认使用本机 hostname
+  -n, --name <名称>     设置并保存设备名，未指定时沿用保存的名称，首次使用本机 hostname
   -p, --port <端口>     本地监听端口，默认 ${DEFAULT_PORT}，被占用时自动顺延
       --out <目录>      接收文件的保存目录，默认为系统下载目录
       --no-open         启动后不自动打开浏览器

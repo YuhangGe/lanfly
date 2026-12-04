@@ -62,15 +62,14 @@ export class PeerStore {
     }
 
     const changed =
+      this.#applyName(existing, info) ||
       !existing.online ||
-      existing.name !== info.name ||
       existing.port !== info.port ||
       existing.host !== host ||
       existing.version !== info.version ||
       existing.roomId !== info.roomId ||
       (upgradeManual && !existing.manual);
 
-    existing.name = info.name;
     existing.port = info.port;
     existing.version = info.version;
     existing.roomId = info.roomId;
@@ -80,6 +79,19 @@ export class PeerStore {
     if (upgradeManual) existing.manual = true;
     if (changed) this.#emit();
     return { ...existing };
+  }
+
+  updateName(info: PeerInfo): void {
+    const peer = this.#peers.get(info.id);
+    if (peer && this.#applyName(peer, info)) this.#emit();
+  }
+
+  #applyName(peer: PeerView, info: PeerInfo): boolean {
+    if ((info.nameRevision ?? 0) < (peer.nameRevision ?? 0)) return false;
+    const changed = peer.name !== info.name;
+    peer.name = info.name;
+    peer.nameRevision = info.nameRevision;
+    return changed;
   }
 
   touch(id: string): void {

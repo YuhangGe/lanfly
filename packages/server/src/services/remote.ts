@@ -66,6 +66,20 @@ export class RemoteClient {
     return parsePeerInfo(data);
   }
 
+  async rename(target: PeerTarget & { id: string }, name: string): Promise<PeerInfo> {
+    const info = parsePeerInfo(
+      await this.#requestJson(
+        target,
+        'PUT',
+        `/api/v1/peer/hosts/${encodeURIComponent(target.id)}/name`,
+        { name },
+      ),
+    );
+    if (info.id !== target.id || info.roomId !== this.identity.roomId)
+      throwActionError(ErrorCodes.PEER_PROTOCOL);
+    return info;
+  }
+
   async hello(target: PeerTarget): Promise<PeerInfo> {
     const data = await this.#requestJson(target, 'POST', PEER_HELLO_PATH, {
       from: this.identity.info,
@@ -269,7 +283,7 @@ export class RemoteClient {
 
   async #requestJson(
     target: PeerTarget,
-    method: 'GET' | 'POST',
+    method: 'GET' | 'POST' | 'PUT',
     path: string,
     payload: unknown,
     timeoutMs = REQUEST_TIMEOUT_MS,

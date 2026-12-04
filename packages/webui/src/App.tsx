@@ -1,27 +1,15 @@
 import type {
-  ActionResultError,
   FileUploadRequest,
   AppState,
   ChatMessage,
   DesktopEvent,
+  DesktopSessionView,
   MessageStatus,
   PeerView,
   SelfInfo,
   TransferView,
 } from '@lanfly/common';
 
-import {
-  appState,
-  cancelTransfer,
-  connectPeer,
-  desktopState,
-  desktopStop,
-  forgetPeer,
-  openDownloads,
-  retryMessage,
-  sendFile,
-  sendMessage,
-} from '@server';
 import { nextTick, onMount, ref, t, vm, watch } from 'jinge';
 
 import type { Toast, UiMessage } from './types';
@@ -37,10 +25,23 @@ import PeerList from './components/PeerList';
 import RemoteDesktopDialog from './components/RemoteDesktopDialog';
 import Toasts from './components/Toasts';
 import Tooltip from './components/Tooltip';
-import { ActionError } from './service/action';
+import {
+  appState,
+  cancelTransfer,
+  connectPeer,
+  renameHost,
+  desktopState,
+  desktopStop,
+  forgetPeer,
+  openDownloads,
+  retryMessage,
+  sendFile,
+  sendMessage,
+} from './service/api';
 import { browserMode, browserName, eventPath, joinBrowser, renameBrowser } from './service/browser';
 import { DeferredFiles } from './service/deferred-files';
 import { emitDesktopEvent } from './service/desktop';
+import { ApiError } from './service/http';
 
 const EMPTY_SELF: SelfInfo = {
   id: '',
@@ -65,8 +66,8 @@ const EMPTY_PEER: PeerView = {
   manual: false,
 };
 
-function errorText(error: ActionResultError | null): string {
-  return error ? new ActionError(error).message : '';
+function errorText(error: ApiError | null): string {
+  return error ? new ApiError(error).message : '';
 }
 
 function truncate(value: string, length: number): string {
@@ -100,6 +101,7 @@ export default function App() {
     desktopPeerId: '',
     desktopSessionId: '',
     desktopSharingId: '',
+    controllerSession: null as DesktopSessionView | null,
     desktopStopping: false,
     desktopSwitch: null as {
       peerId: string;
@@ -107,6 +109,9 @@ export default function App() {
       currentName: string;
       nextName: string;
     } | null,
+    renamePeer: null as Pick<PeerView, 'id' | 'name'> | null,
+    peerNameDraft: '',
+    savingPeerName: false,
     addAddress: '',
     addBusy: false,
     addError: '',
@@ -226,18 +231,18 @@ export default function App() {
 
   async function resumeDesktop() {
     if (browserMode || model.desktopStopping) return;
-    const revision = desktopSharingRevision;
+    const revision = ++desktopSharingRevision;
     const [error, result] = await desktopState({ toastError: false });
     if (error || !result || model.desktopStopping || revision !== desktopSharingRevision) return;
     const active = result.sessions.find(
       (session) =>
-        session.role === 'controlled' &&
-        (session.phase === 'accepted' ||
-          session.phase === 'connecting' ||
-          session.phase === 'connected' ||
-          session.phase === 'disconnected'),
+        session.phase === 'accepted' ||
+        session.phase === 'connecting' ||
+        session.phase === 'connected' ||
+        session.phase === 'disconnected',
     );
-    if (!active) {
+    model.controllerSession = active?.role === 'controller' ? active : null;
+    if (active?.role !== 'controlled') {
       model.desktopSharingId = '';
       return;
     }
@@ -376,6 +381,10 @@ export default function App() {
     source.addEventListener('reload', () => {
       window.location.reload();
     });
+    source.addEventListener('self', (event) => {
+      const self = parseEvent<SelfInfo>(event);
+      if (self) model.self = self;
+    });
     source.addEventListener('peers', (event) => {
       const peers = parseEvent<PeerView[]>(event);
       if (peers) applyPeers(peers);
@@ -407,8 +416,22 @@ export default function App() {
     source.addEventListener('desktop', (event) => {
       const payload = parseEvent<DesktopEvent>(event);
       if (!payload) return;
-      if (payload.type === 'accepted' || payload.type === 'ended') desktopSharingRevision++;
       emitDesktopEvent(payload);
+      if (payload.type === 'accepted' || payload.type === 'ended') desktopSharingRevision++;
+      if (payload.type === 'accepted') {
+        model.controllerSession = payload.session.role === 'controller' ? payload.session : null;
+      } else if (
+        payload.type === 'state' &&
+        model.controllerSession?.sessionId === payload.sessionId
+      ) {
+        desktopSharingRevision++;
+        model.controllerSession.phase = payload.phase;
+      } else if (
+        payload.type === 'ended' &&
+        model.controllerSession?.sessionId === payload.sessionId
+      ) {
+        model.controllerSession = null;
+      }
       if (
         payload.type === 'ended' &&
         model.desktopSharingId &&
@@ -635,6 +658,23 @@ export default function App() {
     model.addBusy = false;
   }
 
+  async function savePeerName() {
+    const peer = model.renamePeer;
+    if (!peer || !model.peerNameDraft.trim() || model.savingPeerName) return;
+    model.savingPeerName = true;
+    try {
+      const [error] = await renameHost(peer.id, model.peerNameDraft.trim());
+      if (error) {
+        pushToast(error.message, 'error');
+        return;
+      }
+      model.renamePeer = null;
+      await refresh();
+    } finally {
+      model.savingPeerName = false;
+    }
+  }
+
   function closeAddPeer() {
     if (model.addBusy) return;
     model.addOpen = false;
@@ -818,16 +858,26 @@ export default function App() {
           <div className="flex min-w-0 items-center gap-2">
             <Avatar name={model.self.name} id={model.self.id} size="sm" />
             <button
-              className="truncate text-left text-[12px] text-neutral-100 disabled:cursor-default"
-              disabled={!browserMode}
+              className="flex min-w-0 items-center gap-1.5 text-[12px] text-neutral-100 hover:text-neutral-110"
+              title={t('修改设备名称')}
+              aria-label={t('修改设备名称')}
               on:click={() => {
-                model.renaming = true;
-                model.browserName = model.self.name;
-                model.joinError = '';
-                model.joinOpen = true;
+                if (browserMode) {
+                  model.renaming = true;
+                  model.browserName = model.self.name;
+                  model.joinError = '';
+                  model.joinOpen = true;
+                } else {
+                  model.renamePeer = model.self;
+                  model.peerNameDraft = model.self.name;
+                }
               }}
             >
-              {model.self.name}
+              <span className="truncate">{model.self.name}</span>
+              <span
+                className="icon-[codicon--edit] shrink-0 text-[12px] text-neutral-80"
+                aria-hidden="true"
+              />
             </button>
             <span
               className="flex shrink-0 items-center gap-1 rounded-full border border-neutral-50 bg-neutral-30 px-1.5 py-0.5 text-[9.5px] text-neutral-80 max-[900px]:hidden"
@@ -1066,16 +1116,26 @@ export default function App() {
                 >
                   <span className="icon-[codicon--arrow-left] text-[16px]" aria-hidden="true" />
                 </Button>
-                <Avatar
-                  name={model.activePeer.name}
-                  id={model.activePeer.id}
-                  online={model.activePeer.online}
-                />
+                <Avatar name={model.activePeer.name} id={model.activePeer.id} />
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-2">
                     <span className="truncate text-[13.5px] font-semibold text-neutral-110">
                       {model.activePeer.name}
                     </span>
+                    {!browserMode && model.activePeer.kind !== 'browser' && (
+                      <Button
+                        size="icon"
+                        className="shrink-0 text-neutral-80 hover:text-neutral-110"
+                        title={t('修改设备名称')}
+                        aria-label={t('修改设备名称')}
+                        on:click={() => {
+                          model.renamePeer = model.activePeer;
+                          model.peerNameDraft = model.activePeer.name;
+                        }}
+                      >
+                        <span className="icon-[codicon--edit] text-[12px]" aria-hidden="true" />
+                      </Button>
+                    )}
                     {model.activePeer.manual && (
                       <span className="rounded-control border border-neutral-50 px-1 py-0.5 text-[9px] text-neutral-80">
                         {t('手动')}
@@ -1114,10 +1174,23 @@ export default function App() {
                       aria-label={model.desktopSharingId ? t('停止远程桌面') : t('远程桌面')}
                       on:click={() => void openDesktop(model.activePeer.id)}
                     >
-                      <span
-                        className={`${model.desktopSharingId ? 'icon-[codicon--debug-stop]' : 'icon-[codicon--share-window]'} align-middle text-[13px] sm:mr-1`}
-                        aria-hidden="true"
-                      />
+                      <span className="relative inline-flex align-middle sm:mr-1">
+                        <span
+                          className={`${model.desktopSharingId ? 'icon-[codicon--debug-stop]' : 'icon-[codicon--share-window]'} text-[13px]`}
+                          aria-hidden="true"
+                        />
+                        {model.connected &&
+                          model.controllerSession?.peerId === model.activePeer.id &&
+                          (model.controllerSession.phase === 'accepted' ||
+                            model.controllerSession.phase === 'connecting' ||
+                            model.controllerSession.phase === 'connected') && (
+                            <span
+                              className="desktop-control-indicator absolute -top-0.5 -right-0.5 size-[5px] rounded-full bg-green-40 ring-1 ring-neutral-20"
+                              role="img"
+                              aria-label={t('已连接')}
+                            />
+                          )}
+                      </span>
                       <span className="max-[760px]:hidden">
                         {model.desktopSharingId ? t('停止远程桌面') : t('远程桌面')}
                       </span>
@@ -1311,6 +1384,60 @@ export default function App() {
               {t('结束并切换')}
             </Button>
           </DialogActions>
+        </Dialog>
+      )}
+
+      {model.renamePeer && (
+        <Dialog
+          title={t('修改设备名称')}
+          size="compact"
+          canClose={!model.savingPeerName}
+          onClose={() => {
+            model.renamePeer = null;
+          }}
+        >
+          <form
+            on:submit={(event) => {
+              event.preventDefault();
+              void savePeerName();
+            }}
+          >
+            <label className="flex flex-col gap-1.5 text-[11px] text-neutral-90">
+              {t('设备名称')}
+              <input
+                data-dialog-initial-focus
+                maxLength={64}
+                autoComplete="off"
+                spellCheck={false}
+                value={model.peerNameDraft}
+                placeholder={model.renamePeer.name}
+                disabled={model.savingPeerName}
+                on:focus={(event) => event.target.select()}
+                on:input={(event) => {
+                  model.peerNameDraft = event.target.value;
+                }}
+                className="rounded-control border border-neutral-60 bg-neutral-40 px-2.5 py-2 text-[12.5px] text-neutral-110 outline-none focus:border-blue-40"
+              />
+            </label>
+            <DialogActions>
+              <Button
+                variant="secondary"
+                disabled={model.savingPeerName}
+                on:click={() => {
+                  model.renamePeer = null;
+                }}
+              >
+                {t('取消')}
+              </Button>
+              <Button
+                type="submit"
+                variant="primary"
+                disabled={model.savingPeerName || !model.peerNameDraft.trim()}
+              >
+                {t('保存')}
+              </Button>
+            </DialogActions>
+          </form>
         </Dialog>
       )}
 

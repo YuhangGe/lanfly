@@ -5,7 +5,6 @@ import {
   fitDesktopResolution,
   type DesktopDisplayModes,
   type DesktopResolutionChoice,
-  type ActionResultError,
   type DesktopEvent,
   type DesktopIceCandidate,
   type DesktopPhase,
@@ -13,6 +12,10 @@ import {
   type DesktopStatus,
   type PeerView,
 } from '@lanfly/common';
+import { nextTick, onMount, ref, t, vm } from 'jinge';
+
+import type { KeyboardRequest } from '../service/desktop-keyboard';
+
 import {
   inputPermissions,
   desktopIce,
@@ -24,28 +27,28 @@ import {
   desktopState,
   desktopStatus,
   desktopStop,
-} from '@server';
-import { nextTick, onMount, ref, t, vm } from 'jinge';
-
-import type { KeyboardRequest } from '../service/desktop-keyboard';
-
-import { ActionError } from '../service/action';
+} from '../service/api';
 import { browserLocalAddress } from '../service/browser';
 import { onDesktopEvent } from '../service/desktop';
 import { DesktopControl } from '../service/desktop-input';
 import { configureDesktopReceiver } from '../service/desktop-video';
 import { DesktopViewport, type DesktopZoom } from '../service/desktop-viewport';
+import { ApiError } from '../service/http';
 import Button from './Button';
+import DesktopZoomSelect from './DesktopZoomSelect';
 import Dialog from './Dialog';
 import { onChanges } from './reactivity';
 
 type UiPhase = 'idle' | 'waiting' | 'connecting' | 'connected' | 'ended' | 'error';
 
 const ICE_SERVERS: RTCIceServer[] = [];
+// The compact five-button toolbar is about 86 × 214 CSS pixels.
+const FULLSCREEN_REVEAL_WIDTH = 172;
+const FULLSCREEN_REVEAL_HEIGHT = 428;
 const BITRATE_OPTIONS = [2_000_000, 4_000_000, 8_000_000, 16_000_000, 32_000_000];
 
-function errorText(error: ActionResultError | null | undefined): string {
-  return error ? new ActionError(error).message : '';
+function errorText(error: ApiError | null | undefined): string {
+  return error ? new ApiError(error).message : '';
 }
 
 function phaseText(phase: UiPhase): string {
@@ -146,6 +149,12 @@ export default function RemoteDesktopDialog(props: {
   const pendingRemote: DesktopIceCandidate[] = [];
   const pendingLocal: DesktopIceCandidate[] = [];
 
+  function sessionPeerName(session: DesktopSessionView | null) {
+    return (
+      session && (props.peers.find((peer) => peer.id === session.peerId)?.name ?? session.peerName)
+    );
+  }
+
   function nativePeers(): PeerView[] {
     return props.peers.filter((peer) => peer.kind !== 'browser' && peer.id !== props.gatewayId);
   }
@@ -202,8 +211,10 @@ export default function RemoteDesktopDialog(props: {
   }
 
   function setView(zoom: DesktopZoom, pan = model.pan) {
-    control?.release();
-    stage.value?.blur();
+    if (pan !== model.pan) {
+      control?.release();
+      stage.value?.blur();
+    }
     model.zoom = zoom;
     model.pan = zoom === 'fit' ? false : pan;
     viewport?.setView(model.zoom, model.pan);
@@ -315,7 +326,7 @@ export default function RemoteDesktopDialog(props: {
   async function startRequest() {
     if (model.busy) return;
     if (props.browserMode) {
-      model.error = new ActionError({ code: 'DESKTOP_LOCAL_ONLY' }).message;
+      model.error = new ApiError({ code: 'DESKTOP_LOCAL_ONLY' }).message;
       return;
     }
     setInitialPeer();
@@ -335,7 +346,7 @@ export default function RemoteDesktopDialog(props: {
       model.status = currentStatus;
       const permissionError = desktopPermissionError(currentStatus, 'controller');
       if (permissionError) {
-        model.error = new ActionError({ code: permissionError }).message;
+        model.error = new ApiError({ code: permissionError }).message;
         return;
       }
       const resolution = requestedResolution();
@@ -361,7 +372,7 @@ export default function RemoteDesktopDialog(props: {
       model.mode = 'controller';
       if (session.peerName) model.bitrates[session.peerName] = model.bitrate;
       model.controlGranted = true;
-      model.error = session.error ? new ActionError({ code: session.error }).message : '';
+      model.error = session.error ? new ApiError({ code: session.error }).message : '';
       model.phase = session.error ? 'error' : statusFromPhase(session.phase);
       if (!session.error && session.phase === 'accepted') void connect(session);
     } finally {
@@ -425,7 +436,7 @@ export default function RemoteDesktopDialog(props: {
           model.error =
             error === null
               ? ''
-              : new ActionError({
+              : new ApiError({
                   code: error instanceof Error ? error.message : 'INPUT_NATIVE_ERROR',
                 }).message;
         },
@@ -559,7 +570,7 @@ export default function RemoteDesktopDialog(props: {
       model.height = event.session.height;
       if (event.session.error) {
         model.phase = 'error';
-        model.error = new ActionError({ code: event.session.error }).message;
+        model.error = new ApiError({ code: event.session.error }).message;
         return;
       }
       model.phase = 'connecting';
@@ -583,13 +594,13 @@ export default function RemoteDesktopDialog(props: {
     } else if (event.type === 'state') {
       model.phase = statusFromPhase(event.phase);
       if (event.error) {
-        model.error = new ActionError({ code: event.error }).message;
+        model.error = new ApiError({ code: event.error }).message;
         if (event.phase === 'failed') cleanupPeer();
       }
     } else if (event.type === 'ended') {
       model.phase = 'ended';
       if (event.reason && event.reason !== 'STOPPED') {
-        model.error = new ActionError({ code: event.reason }).message;
+        model.error = new ApiError({ code: event.reason }).message;
       }
       cleanupPeer();
     }
@@ -717,9 +728,10 @@ export default function RemoteDesktopDialog(props: {
         session &&
         (model.phase === 'waiting' || model.phase === 'connecting' || model.phase === 'connected')
       ) {
-        const url = props.browserMode ? '/api/v1/browser/rpc/desktopStop' : '/__rpc/desktopStop';
+        const url = '/api/v1/local/desktop/stop';
         const body = JSON.stringify({
-          json: { sessionId: session.sessionId, reason: 'PAGE_CLOSED' },
+          sessionId: session.sessionId,
+          reason: 'PAGE_CLOSED',
         });
         navigator.sendBeacon(url, new Blob([body], { type: 'application/json' }));
       }
@@ -785,8 +797,10 @@ export default function RemoteDesktopDialog(props: {
         className="desktop-session-view flex min-h-0 flex-1 flex-col gap-3 text-[12px] text-neutral-90"
         on:pointerMove={(event) => {
           if (!model.fullscreen) return;
-          const revealWidth = model.fullscreenTools ? (toolbar.value?.offsetWidth ?? 0) + 28 : 36;
-          model.fullscreenTools = window.innerWidth - event.clientX <= revealWidth;
+          model.fullscreenTools =
+            (window.innerWidth - event.clientX <= FULLSCREEN_REVEAL_WIDTH &&
+              event.clientY <= FULLSCREEN_REVEAL_HEIGHT) ||
+            (event.target instanceof Node && !!toolbar.value?.contains(event.target));
         }}
         on:pointerLeave={() => {
           model.fullscreenTools = false;
@@ -803,7 +817,6 @@ export default function RemoteDesktopDialog(props: {
               aria-label={t('远程桌面')}
               on:click={() => {
                 model.fullscreenTools = true;
-                void nextTick().then(() => toolbar.value?.querySelector('select')?.focus());
               }}
             >
               <span className="icon-[codicon--chevron-left]" aria-hidden="true" />
@@ -823,10 +836,6 @@ export default function RemoteDesktopDialog(props: {
               )
                 document.activeElement.blur();
             }}
-            on:change={(event) => {
-              if (model.fullscreen && event.target instanceof HTMLSelectElement)
-                event.target.blur();
-            }}
           >
             <div className="desktop-view-status flex min-w-0 flex-1 items-center gap-2 text-[14px] text-neutral-110">
               {model.session && (
@@ -840,38 +849,18 @@ export default function RemoteDesktopDialog(props: {
                   }`}
                 />
               )}
-              <strong className="min-w-0 truncate">
-                {model.session
-                  ? `${model.session.peerName} · ${phaseText(model.phase)}`
-                  : t('远程桌面')}
+              <strong
+                className="min-w-0 truncate"
+                title={sessionPeerName(model.session) ?? undefined}
+              >
+                {sessionPeerName(model.session) ?? t('远程桌面')}
+                {model.session && model.phase !== 'connected' ? ` · ${phaseText(model.phase)}` : ''}
               </strong>
-              {model.controlGranted &&
-                (model.phase === 'connecting' || model.phase === 'connected') && (
-                  <span className="shrink-0 rounded-full border border-green-40/40 bg-green-40/10 px-1.5 py-0.5 text-[9.5px] font-normal text-green-40">
-                    {t('可控制')}
-                  </span>
-                )}
             </div>
             <div className="desktop-view-actions flex shrink-0 flex-wrap items-center justify-end gap-2">
               {model.session?.role === 'controller' && model.phase === 'connected' && (
                 <>
-                  <label className="flex items-center gap-1.5">
-                    <select
-                      aria-label={t('缩放')}
-                      value={model.zoom}
-                      className="rounded-control border border-neutral-60 bg-neutral-40 px-2 py-1"
-                      on:change={(event) =>
-                        setView((event.target as HTMLSelectElement).value as DesktopZoom)
-                      }
-                    >
-                      <option value="fit">{t('适应窗口')}</option>
-                      <option value="actual">{t('原始像素')}</option>
-                      <option value="1.25">125%</option>
-                      <option value="1.5">150%</option>
-                      <option value="2">200%</option>
-                      <option value="3">300%</option>
-                    </select>
-                  </label>
+                  <DesktopZoomSelect value={model.zoom} onChange={(zoom) => setView(zoom)} />
                   <Button
                     size="bare"
                     variant={model.pan ? 'primary' : 'ghost'}
@@ -927,8 +916,8 @@ export default function RemoteDesktopDialog(props: {
               )}
               <Button
                 size="bare"
-                variant={model.session ? 'danger' : 'ghost'}
-                className={`grid size-8 place-items-center rounded-control text-[18px] leading-none ${model.session ? '' : 'text-neutral-90 hover:text-neutral-110'}`}
+                variant={model.session ? 'plain' : 'ghost'}
+                className={`grid size-8 place-items-center rounded-control text-[18px] leading-none ${model.session ? 'desktop-stop-button' : 'text-neutral-90 hover:text-neutral-110'}`}
                 disabled={model.busy}
                 title={
                   model.session ? t('停止远程桌面') : t('关闭{title}', { title: t('远程桌面') })
@@ -1050,7 +1039,7 @@ export default function RemoteDesktopDialog(props: {
             <div className="rounded-control border border-neutral-50 bg-neutral-20 p-4 text-[12px] leading-relaxed text-neutral-80">
               <p className="m-0">
                 {t('正在向 {name} 共享屏幕，鼠标键盘控制已同时开启。', {
-                  name: model.session.peerName,
+                  name: sessionPeerName(model.session) ?? model.session.peerName,
                 })}
               </p>
               <p className="mt-1 mb-0 text-[11px] text-neutral-70">
@@ -1088,7 +1077,7 @@ export default function RemoteDesktopDialog(props: {
                   <span className="text-[11.5px]">{phaseText(model.phase)}…</span>
                   {model.session && (
                     <span className="text-[10.5px] text-neutral-70">
-                      {model.session.peerName} · WebRTC / H.264
+                      {sessionPeerName(model.session)} · WebRTC / H.264
                     </span>
                   )}
                 </div>

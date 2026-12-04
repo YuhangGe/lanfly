@@ -1,3 +1,4 @@
+import type { FastifyInstance } from 'fastify';
 import type { AddressInfo } from 'node:net';
 
 import {
@@ -12,15 +13,13 @@ import {
   type TransferOfferPayload,
   type TransferView,
 } from '@lanfly/common';
-import http from 'node:http';
-import path from 'node:path';
 
 import type { ServerConfig } from './config';
+import type { DataStore } from './data';
 
 import { ErrorCodes, errorCode, throwActionError } from './core/errors';
-import { createHttpHandler } from './core/router';
+import { createHttpServer } from './core/router';
 import { randomToken } from './core/security';
-import { DataStore } from './data';
 import { DesktopService } from './desktop/service';
 import { MulticastDiscovery } from './discovery/multicast';
 import { InputService } from './input/service';
@@ -52,7 +51,7 @@ export class Application {
   readonly desktop: DesktopService;
   readonly state: DataStore;
 
-  #server: http.Server | undefined;
+  #server: FastifyInstance | undefined;
   #discovery: MulticastDiscovery | undefined;
   #pruneTimer: NodeJS.Timeout | undefined;
   #heartbeatTimer: NodeJS.Timeout | undefined;
@@ -66,7 +65,7 @@ export class Application {
     this.transfers = new TransferStore(this.events);
     this.remote = new RemoteClient(this.identity, this.identity.room);
     this.input = new InputService(this.identity.name, this.events, { roomId: config.roomId });
-    this.state = new DataStore(path.dirname(this.input.store.file));
+    this.state = this.input.store.storage;
     this.network = new BrowserNetwork(this);
     this.desktop = new DesktopService(this);
     this.events.peersProvider = () => this.network.peers();
@@ -75,11 +74,6 @@ export class Application {
 
   async start(): Promise<number> {
     await this.input.initialize();
-    try {
-      await this.state.load();
-    } catch (error) {
-      logger.debug(`无法读取启动状态：${String(error)}`);
-    }
     const rememberFastClient = () => {
       void this.state.set('startupFastClient', Date.now()).catch(() => undefined);
     };
@@ -91,11 +85,10 @@ export class Application {
       logger.error(`无法创建下载目录 ${this.identity.downloadsDir}: ${String(error)}`);
       throwActionError(ErrorCodes.DOWNLOAD_DIR_ERROR);
     }
-    const server = http.createServer(createHttpHandler(this));
-    server.on('upgrade', (request, socket, head) => this.input.upgrade(request, socket, head));
-    server.on('clientError', (_error, socket) => {
-      socket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
-    });
+    const server = createHttpServer(this);
+    server.server.on('upgrade', (request, socket, head) =>
+      this.input.upgrade(request, socket, head),
+    );
     this.#server = server;
     const port = await listenWithFallback(server, this.config.port, 20);
     this.identity.port = port;
@@ -174,13 +167,7 @@ export class Application {
     const server = this.#server;
     this.#server = undefined;
     if (server) {
-      await new Promise<void>((resolve) => {
-        server.close(() => resolve());
-        setTimeout(() => {
-          server.closeAllConnections();
-          resolve();
-        }, 800).unref();
-      });
+      await server.close();
     }
     await this.network.stop();
   }
@@ -192,6 +179,29 @@ export class Application {
       messages: this.messages.list(),
       transfers: this.transfers.list(),
     };
+  }
+
+  async renameSelf(name: string): Promise<PeerInfo> {
+    await this.state.set('name', name);
+    this.identity.name = name;
+    this.identity.nameRevision++;
+    this.config.name = name;
+    this.input.name = name;
+    this.events.broadcast('self', this.identity.self);
+    this.network.publishBrowserPeers();
+    this.#discovery?.announce();
+    void this.network.sync();
+    return this.identity.info;
+  }
+
+  async renameHost(peerId: string, name: string): Promise<void> {
+    if (peerId === this.identity.id) {
+      await this.renameSelf(name);
+      return;
+    }
+    const peer = this.#requirePeer(peerId);
+    const info = await this.remote.rename(peer, name);
+    this.peers.updateName(info);
   }
 
   async sendMessage(input: { peerId: string; text: string }): Promise<ChatMessage> {
@@ -420,36 +430,23 @@ export class Application {
 }
 
 async function listenWithFallback(
-  server: http.Server,
+  server: FastifyInstance,
   requestedPort: number,
   attempts: number,
 ): Promise<number> {
-  return new Promise<number>((resolve, reject) => {
-    let port = requestedPort;
-    let remaining = requestedPort === 0 ? 1 : attempts;
-
-    const cleanup = () => {
-      server.off('listening', onListening);
-      server.off('error', onError);
-    };
-    const onListening = () => {
-      cleanup();
-      resolve((server.address() as AddressInfo).port);
-    };
-    const onError = (error: NodeJS.ErrnoException) => {
-      if (error.code === 'EADDRINUSE' && remaining > 1) {
-        remaining -= 1;
-        port += 1;
-        logger.warn(`端口 ${port - 1} 已被占用，改用 ${port}`);
-        server.listen(port, '0.0.0.0');
-        return;
-      }
-      cleanup();
-      reject(error);
-    };
-
-    server.on('error', onError);
-    server.once('listening', onListening);
-    server.listen(port, '0.0.0.0');
-  });
+  for (let port = requestedPort; ; port++) {
+    try {
+      await server.listen({ port, host: '0.0.0.0' });
+      return (server.server.address() as AddressInfo).port;
+    } catch (error) {
+      if (
+        (error as NodeJS.ErrnoException).code !== 'EADDRINUSE' ||
+        !requestedPort ||
+        port + 1 >= requestedPort + attempts ||
+        port >= 65535
+      )
+        throw error;
+      logger.warn(`端口 ${port} 已被占用，改用 ${port + 1}`);
+    }
+  }
 }

@@ -204,7 +204,9 @@ export class BrowserNetwork {
 
   #info(id: string, name: string): PeerInfo {
     return {
-      ...this.app.identity.info,
+      port: this.app.identity.port,
+      version: this.app.identity.version,
+      roomId: this.app.identity.roomId,
       id,
       name,
       kind: 'browser',
@@ -369,6 +371,7 @@ export class BrowserNetwork {
         throw new HttpError(400, 'INVALID_BROWSER_ROSTER');
       seen.add(b.id);
     }
+    this.app.peers.updateName(payload.from);
     this.remoteBrowsers.set(senderId, { at: Date.now(), peers: payload.browsers });
     this.publishPeers();
   }

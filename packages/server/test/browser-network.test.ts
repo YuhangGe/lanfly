@@ -5,12 +5,12 @@ import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { createServer, request as httpRequest } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { parse, stringify } from 'superjson';
 
 import { Application } from '../src/app';
 import { createServerConfig } from '../src/config';
 import { randomToken } from '../src/core/security';
 import { BROWSER_OFFER_TTL } from '../src/services/browser-network';
+import { temporaryPath } from '../src/services/downloads';
 
 type Device = { app: Application; id: string; cookie?: string; name: string };
 const apps: Application[] = [];
@@ -66,24 +66,23 @@ async function join(
   const { id } = (await response.json()) as { id: string };
   return { app, id, name, cookie: response.headers.get('set-cookie')!.split(';')[0] };
 }
-async function rpc<T>(device: Device, action: string, input?: unknown): Promise<T> {
-  const url = `${base(device.app)}${device.cookie ? '/api/v1/browser/rpc/' : '/__rpc/'}${action}`;
+async function api<T>(device: Device, method: string, path: string, input?: unknown): Promise<T> {
+  const url = base(device.app) + (device.cookie ? '/api/v1/browser' : '/api/v1/local') + path;
   const response = await fetch(url, {
-    method: 'POST',
+    method,
     headers: {
       origin: base(device.app),
-      'content-type': 'application/json',
+      ...(input === undefined ? {} : { 'content-type': 'application/json' }),
       ...(device.cookie ? { cookie: device.cookie } : {}),
     },
-    body: input === undefined ? undefined : stringify(input),
+    body: JSON.stringify(input),
   });
-  if (!response.ok) throw new Error(`${action} ${response.status}: ${await response.text()}`);
-  const [error, data] = parse<[{ code: string } | null, T]>(await response.text());
-  if (error) throw new Error(error.code);
-  return data;
+  if (!response.ok)
+    throw new Error(`${method} ${path} ${response.status}: ${await response.text()}`);
+  return (response.status === 204 ? undefined : await response.json()) as T;
 }
 async function state(device: Device) {
-  return rpc<AppState>(device, 'appState');
+  return api<AppState>(device, 'GET', '/state');
 }
 async function connect(a: Device, b: Device) {
   await a.app.connectPeer({ address: base(b.app) });
@@ -179,7 +178,7 @@ describe('browser devices and one-hop routing', () => {
     for (const source of devices)
       for (const target of devices.filter((d) => d !== source)) {
         const text = `${source.name}->${target.name}`;
-        await rpc(source, 'sendMessage', { peerId: target.id, text });
+        await api(source, 'POST', '/messages', { peerId: target.id, text });
         const incoming = (await state(target)).messages.find(
           (m) => m.text === text && m.direction === 'in',
         );
@@ -188,12 +187,13 @@ describe('browser devices and one-hop routing', () => {
           expect((await state(other)).messages.some((m) => m.text === text)).toBe(false);
       }
     // The gateway cannot be used as an arbitrary multi-hop router.
-    const rejected = await fetch(`${base(a.app)}/api/v1/browser/rpc/sendMessage`, {
+    const rejected = await fetch(`${base(a.app)}/api/v1/browser/messages`, {
       method: 'POST',
-      headers: { origin: base(a.app), cookie: a1.cookie! },
-      body: stringify({ peerId: c.id, text: 'must fail' }),
+      headers: { origin: base(a.app), cookie: a1.cookie!, 'content-type': 'application/json' },
+      body: JSON.stringify({ peerId: c.id, text: 'must fail' }),
     });
-    expect(parse<[{ code: string }]>(await rejected.text())[0].code).toBe('PEER_UNREACHABLE');
+    expect(rejected.status).toBe(502);
+    expect(await rejected.json()).toEqual({ error: 'PEER_UNREACHABLE' });
     // Refreshing and multiple tabs retain one device identity.
     const again = await join(a.app, 'a1 renamed', a1.cookie!.split('=')[1].split('.')[0]);
     expect(again.id).toBe(a1.id);
@@ -225,7 +225,7 @@ describe('browser devices and one-hop routing', () => {
     for (const source of devices)
       for (const target of devices.filter((d) => d !== source)) {
         const content = `${source.name}->${target.name}`;
-        const sent = await rpc<SendFileResult>(source, 'sendFile', {
+        const sent = await api<SendFileResult>(source, 'POST', '/transfers', {
           peerId: target.id,
           file: {
             name: `${source.name}-${target.name}.txt`,
@@ -296,65 +296,118 @@ describe('browser devices and one-hop routing', () => {
     ).toBe(404);
   });
 
-  it('forwards the first bytes before the sender finishes, including A-to-B browser routing', async () => {
-    const a = await host('A');
-    const b = await host('B');
-    await connect(a, b);
-    const source = await join(a.app, 'Android');
-    const target = await join(b.app, 'iOS');
-    await sync();
-    const sender = await listen(source);
-    const sent = await rpc<SendFileResult>(source, 'sendFile', {
+  it('writes the first PC-to-PC chunk to the receiver before the sender finishes', async () => {
+    const source = await host('PC sender');
+    const target = await host('PC receiver');
+    await connect(source, target);
+    const first = Buffer.alloc(64 * 1024, 65);
+    const last = Buffer.alloc(3 * 1024 * 1024, 66);
+    const file = {
+      name: 'stream.json',
+      mime: 'application/json',
+      size: first.length + last.length,
+    };
+    const offer = await api<SendFileResult>(source, 'POST', '/transfers', {
       peerId: target.id,
-      file: { name: 'stream.bin', size: 128 * 1024, mime: 'application/octet-stream' },
+      file,
     });
-    expect(sent.deferred).toBe(true);
-    expect(sender.events).toHaveLength(0);
-    expect(await readdir(a.app.identity.downloadsDir)).toEqual([]);
-    expect(await readdir(b.app.identity.downloadsDir)).toEqual([]);
-    const controller = new AbortController();
-    const downloading = fetch(`${base(target.app)}/api/v1/browser/download/${sent.transferId}`, {
-      headers: { cookie: target.cookie! },
-      signal: controller.signal,
+    const upload = httpRequest(base(source.app) + offer.uploadUrl, {
+      method: 'POST',
+      headers: { 'content-type': file.mime, 'content-length': file.size },
     });
-    await waitFor(() => sender.events.length === 1);
-    const instruction = sender.events[0];
-    let finishUpload!: (status: number) => void;
-    const finished = new Promise<number>((resolve) => {
-      finishUpload = resolve;
+    const completed = new Promise<number | undefined>((resolve, reject) => {
+      upload.once('response', (res) => {
+        res.resume();
+        res.once('end', () => resolve(res.statusCode));
+      });
+      upload.once('error', reject);
     });
-    const request = httpRequest(
-      `${base(source.app)}${instruction.uploadUrl}`,
-      {
-        method: 'POST',
-        headers: { origin: base(source.app), cookie: source.cookie!, 'content-length': 128 * 1024 },
-      },
-      (response) => {
-        response.resume();
-        response.on('end', () => finishUpload(response.statusCode!));
-      },
-    );
-    request.on('error', () => finishUpload(0));
-    request.write(Buffer.alloc(64 * 1024, 65));
-    const response = await downloading;
-    expect(response.status).toBe(200);
-    const reader = response.body!.getReader();
-    const first = await reader.read();
-    expect(first.value!.length).toBeGreaterThan(0);
-    expect(first.value![0]).toBe(65);
-    expect(request.writableEnded).toBe(false);
-    request.end(Buffer.alloc(64 * 1024, 66));
-    let bytes = first.value!.length;
-    while (true) {
-      const chunk = await reader.read();
-      if (chunk.done) break;
-      bytes += chunk.value.length;
+    try {
+      upload.write(first);
+      const partial = temporaryPath(target.app.identity.downloadsDir, offer.transferId);
+      await waitFor(async () =>
+        (await readFile(partial).catch(() => Buffer.alloc(0))).equals(first),
+      );
+      expect(upload.writableEnded).toBe(false);
+      upload.end(last);
+      expect(await completed).toBe(200);
+      expect(await readFile(path.join(target.app.identity.downloadsDir, file.name))).toEqual(
+        Buffer.concat([first, last]),
+      );
+      expect(await readdir(source.app.identity.downloadsDir)).toEqual([]);
+    } finally {
+      upload.destroy();
+      await completed.catch(() => undefined);
     }
-    expect(bytes).toBe(128 * 1024);
-    expect(await finished).toBe(200);
-    expect(await readdir(a.app.identity.downloadsDir)).toEqual([]);
-    expect(await readdir(b.app.identity.downloadsDir)).toEqual([]);
   });
+
+  it.each(['PC', 'browser'])(
+    'streams %s to a mobile browser across gateways before upload finishes',
+    async (kind) => {
+      const a = await host('A');
+      const b = await host('B');
+      await connect(a, b);
+      const source = kind === 'PC' ? a : await join(a.app, 'Android');
+      const target = await join(b.app, 'iOS');
+      await sync();
+      const sender = await listen(source);
+      const sent = await api<SendFileResult>(source, 'POST', '/transfers', {
+        peerId: target.id,
+        file: { name: 'stream.bin', size: 128 * 1024, mime: 'application/octet-stream' },
+      });
+      expect(sent.deferred).toBe(true);
+      expect(sender.events).toHaveLength(0);
+      expect(await readdir(a.app.identity.downloadsDir)).toEqual([]);
+      expect(await readdir(b.app.identity.downloadsDir)).toEqual([]);
+      const controller = new AbortController();
+      const downloading = fetch(`${base(target.app)}/api/v1/browser/download/${sent.transferId}`, {
+        headers: { cookie: target.cookie! },
+        signal: controller.signal,
+      });
+      await waitFor(() => sender.events.length === 1);
+      const instruction = sender.events[0];
+      let finishUpload!: (status: number) => void;
+      const finished = new Promise<number>((resolve) => {
+        finishUpload = resolve;
+      });
+      const request = httpRequest(
+        `${base(source.app)}${instruction.uploadUrl}`,
+        {
+          method: 'POST',
+          headers: {
+            origin: base(source.app),
+            ...(source.cookie ? { cookie: source.cookie } : {}),
+            'content-type': 'application/json',
+            'content-length': 128 * 1024,
+          },
+        },
+        (response) => {
+          response.resume();
+          response.on('end', () => finishUpload(response.statusCode!));
+        },
+      );
+      request.on('error', () => finishUpload(0));
+      request.write(Buffer.alloc(64 * 1024, 65));
+      const response = await downloading;
+      expect(response.status).toBe(200);
+      const reader = response.body!.getReader();
+      const first = await reader.read();
+      expect(first.value!.length).toBeGreaterThan(0);
+      expect(first.value![0]).toBe(65);
+      expect(request.writableEnded).toBe(false);
+      request.end(Buffer.alloc(64 * 1024, 66));
+      let bytes = first.value!.length;
+      while (true) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        bytes += chunk.value.length;
+      }
+      expect(bytes).toBe(128 * 1024);
+      expect(await finished).toBe(200);
+      expect(await readdir(a.app.identity.downloadsDir)).toEqual([]);
+      expect(await readdir(b.app.identity.downloadsDir)).toEqual([]);
+    },
+  );
 
   it('aborts the upstream upload when a cross-host download is canceled mid-stream', async () => {
     const a = await host('A');
@@ -364,7 +417,7 @@ describe('browser devices and one-hop routing', () => {
     const target = await join(b.app, 'iOS');
     await sync();
     const sender = await listen(source);
-    const sent = await rpc<SendFileResult>(source, 'sendFile', {
+    const sent = await api<SendFileResult>(source, 'POST', '/transfers', {
       peerId: target.id,
       file: { name: 'abort.bin', size: 1024 * 1024, mime: 'application/octet-stream' },
     });
@@ -419,7 +472,7 @@ describe('browser devices and one-hop routing', () => {
     const source = await join(a.app, 'Android');
     const target = await join(a.app, 'iOS');
     a.app.network.downloadWaitTimeoutMs = 30;
-    const sent = await rpc<SendFileResult>(source, 'sendFile', {
+    const sent = await api<SendFileResult>(source, 'POST', '/transfers', {
       peerId: target.id,
       file: { name: 'missing.txt', size: 1, mime: 'text/plain' },
     });
@@ -449,7 +502,7 @@ describe('browser devices and one-hop routing', () => {
     const target = await join(b.app, 'iOS');
     await sync();
     const sender = await listen(source);
-    const sent = await rpc<SendFileResult>(source, 'sendFile', {
+    const sent = await api<SendFileResult>(source, 'POST', '/transfers', {
       peerId: target.id,
       file: { name: 'cancel.txt', size: 3, mime: 'text/plain' },
     });
@@ -481,7 +534,7 @@ describe('browser devices and one-hop routing', () => {
     const uploading = upload(source, { ...sent, uploadUrl: sender.events[1].uploadUrl }, 'new');
     expect(await (await next).text()).toBe('new');
     await uploading;
-    await rpc(source, 'cancelTransfer', { transferId: sent.transferId });
+    await api(source, 'DELETE', `/transfers/${sent.transferId}`);
     await waitFor(
       async () =>
         (await state(target)).transfers.find((t) => t.id === sent.transferId)?.status ===
@@ -501,26 +554,26 @@ describe('browser devices and one-hop routing', () => {
     expect((await join(a.app, 'phone')).id).toStartWith('web-');
     const token = randomToken();
     const phone = await join(a.app, 'iOS', token);
-    for (const action of [
-      'desktopRequest',
-      'desktopDisplay',
-      'desktopState',
-      'desktopOffer',
-      'desktopIce',
-      'desktopStop',
-      'desktopKeyboard',
-      'inputConnect',
-      'inputEnable',
-      'inputRefresh',
-      'openDownloads',
-      'connectPeer',
-      'forgetPeer',
+    for (const [method, path] of [
+      ['POST', '/desktop/sessions'],
+      ['GET', '/desktop/displays/id'],
+      ['GET', '/desktop/state'],
+      ['POST', '/desktop/offer'],
+      ['POST', '/desktop/ice'],
+      ['POST', '/desktop/stop'],
+      ['POST', '/desktop/keyboard'],
+      ['POST', '/input/connection'],
+      ['POST', '/input/enable'],
+      ['POST', '/input/refresh'],
+      ['POST', '/downloads/open'],
+      ['POST', '/peers'],
+      ['DELETE', '/peers/id'],
     ]) {
-      const response = await fetch(`${base(a.app)}/api/v1/browser/rpc/${action}`, {
-        method: 'POST',
+      const response = await fetch(base(a.app) + '/api/v1/browser' + path, {
+        method,
         headers: { origin: base(a.app), cookie: phone.cookie! },
       });
-      expect(response.status).toBe(403);
+      expect(response.status).toBe(404);
     }
     const csrf = await fetch(`${base(a.app)}/api/v1/browser/join`, {
       method: 'POST',
@@ -531,8 +584,8 @@ describe('browser devices and one-hop routing', () => {
     const crossRoom = await host('other', 'different');
     expect(
       (
-        await fetch(`${base(crossRoom.app)}/api/v1/browser/rpc/appState`, {
-          method: 'POST',
+        await fetch(`${base(crossRoom.app)}/api/v1/browser/state`, {
+          method: 'GET',
           headers: { origin: base(crossRoom.app), cookie: phone.cookie! },
         })
       ).status,
@@ -553,12 +606,12 @@ describe('browser devices and one-hop routing', () => {
     await a.app.connectPeer({ address: `http://localhost:${b.app.identity.port}` });
     const phone = await join(a.app, 'phone');
     // Delivery includes only the sender gateway's own leaves, so no roster polling race is required.
-    await rpc(phone, 'sendMessage', { peerId: b.id, text: 'immediate' });
+    await api(phone, 'POST', '/messages', { peerId: b.id, text: 'immediate' });
     expect((await state(b)).messages.find((m) => m.text === 'immediate')?.peerId).toBe(phone.id);
-    await rpc(b, 'sendMessage', { peerId: phone.id, text: 'reply' });
+    await api(b, 'POST', '/messages', { peerId: phone.id, text: 'reply' });
     expect((await state(phone)).messages.some((m) => m.text === 'reply')).toBe(true);
     const content = 'private file';
-    const sent = await rpc<SendFileResult>(phone, 'sendFile', {
+    const sent = await api<SendFileResult>(phone, 'POST', '/transfers', {
       peerId: b.id,
       file: { name: 'private.txt', size: content.length, mime: 'text/plain' },
     });
@@ -578,7 +631,7 @@ describe('browser devices and one-hop routing', () => {
     const a = await host('A');
     const source = await join(a.app, 'sender');
     const target = await join(a.app, 'receiver');
-    const sent = await rpc<SendFileResult>(source, 'sendFile', {
+    const sent = await api<SendFileResult>(source, 'POST', '/transfers', {
       peerId: a.id,
       file: { name: 'incomplete.txt', size: 10, mime: 'text/plain' },
     });
@@ -598,8 +651,8 @@ describe('browser devices and one-hop routing', () => {
       'failed',
     );
     expect(await readdir(a.app.identity.downloadsDir)).toEqual([]);
-    const anonymous = await fetch(`${base(a.app)}/api/v1/browser/rpc/appState`, {
-      method: 'POST',
+    const anonymous = await fetch(`${base(a.app)}/api/v1/browser/state`, {
+      method: 'GET',
       headers: { origin: base(a.app) },
     });
     expect(anonymous.status).toBe(401);

@@ -21,7 +21,7 @@ script/                构建、发布、原生打包脚本
 
 ### 本地页面与主机通信
 
-- Node 服务默认监听 `8087`，本地 WebUI 通过 `/__rpc/*` 调用本机能力。
+- Fastify 服务默认监听 `8087`，本地 WebUI 通过 `/api/v1/local/*` 调用本机能力。
 - 本地页面通过 `/events` SSE 接收消息、文件、键鼠和桌面事件。
 - 浏览器设备通过 `/api/v1/browser/*` 加入，独立身份保存在签名 cookie 中。
 - 主机之间通过 `/api/v1/peer/*` 通信，使用 `x-lanfly-room` 和 `x-lanfly-id` 绑定来源。
@@ -145,7 +145,7 @@ pnpm test          # 单元 + 双实例集成测试
 
 键鼠和远程桌面实现位于 `native/`（Rust/Neon/Quartz/ScreenCaptureKit/VideoToolbox/webrtc-rs）以及 `packages/server/src/input/`、`packages/server/src/desktop/`。本地开发需要先运行 `pnpm build:native` 生成 `native/index.node`；`pnpm build` 只构建 JS 和 WebUI，不要求其它系统安装 Rust。
 
-本机界面的远程桌面在画面区域获得焦点时，通过本机原生组件捕获键盘；鼠标仍按视频坐标转发。Caps Lock 使用物理按下通知，和普通按键共用有序通道。主控端需要辅助功能和输入监控权限。失焦、最小化、断连会释放捕获；原生层还会在前台进程改变或 750ms 未续约时自动释放。Ctrl + Option + Command + Esc 可紧急释放本机键盘。焦点请求使用页面标识和递增版本，避免延迟请求重新捕获键盘。通过 IP 接入的浏览器设备不支持远程桌面或独立键鼠共享，前端隐藏入口，后端拒绝对应 RPC。
+本机界面的远程桌面在画面区域获得焦点时，通过本机原生组件捕获键盘；鼠标仍按视频坐标转发。Caps Lock 使用物理按下通知，和普通按键共用有序通道。主控端需要辅助功能和输入监控权限。失焦、最小化、断连会释放捕获；原生层还会在前台进程改变或 750ms 未续约时自动释放。Ctrl + Option + Command + Esc 可紧急释放本机键盘。焦点请求使用页面标识和递增版本，避免延迟请求重新捕获键盘。通过 IP 接入的浏览器设备不支持远程桌面或独立键鼠共享，前端隐藏入口，后端仅在本机提供对应 HTTP 路由。
 
 连接前主控端检查辅助功能和输入监控权限，受控端检查屏幕录制和辅助功能权限；主控端不需要屏幕录制权限。先查询受控端权限，再发起会话；受控端在接受请求和启动采集前再次检查权限。不支持仅共享屏幕，无法返回权限信息的旧版本需先升级。
 
@@ -159,7 +159,7 @@ pnpm test          # 单元 + 双实例集成测试
 
 连接前可选择远端支持的逻辑桌面分辨率，或适配主控屏幕。适配时优先读取主控原生显示器像素尺寸，无法读取时使用屏幕尺寸乘像素密度；与受控模式的实际 backing 像素比较，避免混用 Retina 逻辑尺寸。原生枚举按实际切换时相同的密度、刷新率优先级选择每个逻辑尺寸的 backing 像素。
 
-分辨率偏好写入提供主控 RPC 的 lanfly 实例的 `data.json`，按主控、受控设备名称 pair 分别保存，读取时使用当前主控名称筛选。`fit` 每次按当时屏幕重新计算，固定模式不再受支持时回退为保持当前；不再依赖浏览器 localStorage。原生层在采集开始前切换，会话停止或启动失败时恢复原模式；受控端用户主动选择其他模式后不会被覆盖。分辨率在会话期间固定，最小化保留当前模式。旧原生组件或旧对端不支持枚举时保留原设置。
+分辨率偏好写入提供主控 HTTP 接口 的 lanfly 实例的 `data.json`，按主控、受控设备名称 pair 分别保存，读取时使用当前主控名称筛选。`fit` 每次按当时屏幕重新计算，固定模式不再受支持时回退为保持当前；不再依赖浏览器 localStorage。原生层在采集开始前切换，会话停止或启动失败时恢复原模式；受控端用户主动选择其他模式后不会被覆盖。分辨率在会话期间固定，最小化保留当前模式。旧原生组件或旧对端不支持枚举时保留原设置。
 
 `pnpm build && node script/test-desktop-display.mjs` 在 macOS Chrome 无界面模式下验证分辨率选项和请求、铺满/全屏、缩放平移及点击坐标，不切换真实显示器、不捕获系统键盘。
 
@@ -203,21 +203,24 @@ pnpm test          # 单元 + 双实例集成测试
 
 ## 两台 Mac 的远程调试
 
-`script/remote-test.ts` 是独立于产品服务的开发工具。接收端只需持续运行一次，控制端可反复发送新脚本、更新指定源码文件，并取回日志和截图。持有令牌即可在接收端执行当前用户权限下的任意脚本，只用于可信局域网，结束时在接收端按 Ctrl+C。
+`script/remote-test.ts` 是独立于产品服务的开发工具。接收端只需持续运行一次，控制端可反复发送新脚本、更新指定源码文件，并取回日志和截图。接收端按 TCP 连接的来源 IP 识别主控，其脚本以接收端当前用户的权限执行。此模式面向主控 IP 稳定的可信局域网。
 
 接收端同步源码、安装依赖后，在已经授予辅助功能、输入监控及屏幕录制权限的终端中启动：
 
 ```sh
+# 首次启动时填主控的局域网 IP
+pnpm remote-test serve 192.168.1.10
+
+# 以后沿用已保存的主控地址
 pnpm remote-test serve
 ```
 
-默认监听所有网卡的 `8098` 端口。终端会显示 `LANFLY_REMOTE_URL=... LANFLY_REMOTE_TOKEN=...`；把这行交给当前调试会话即可。首次生成的随机令牌保存在被 Git 忽略的 `.tmp/remote-test/token`，重启沿用；可通过同名环境变量指定令牌，通过 `LANFLY_REMOTE_PORT` / `LANFLY_REMOTE_HOST` 指定端口与监听地址。首次启动如有系统入站连接提示，需要允许该终端/Bun 接收局域网连接。
+主控地址保存在接收端的 `.tmp/remote-test/controller-ip`。主控更换 IP 时，用新地址重新启动即可。接收端默认监听 8098 端口，可通过 `LANFLY_REMOTE_PORT` 和 `LANFLY_REMOTE_HOST` 修改端口和监听地址。
 
-控制端设置接收端提供的两个变量后使用：
+控制端使用接收端终端输出的 URL。
 
 ```sh
 export LANFLY_REMOTE_URL=http://192.168.1.20:8098
-export LANFLY_REMOTE_TOKEN=接收端输出的令牌
 
 pnpm remote-test status
 pnpm remote-test run script/remote-input-probe.ts
@@ -231,6 +234,9 @@ pnpm remote-test push native/src/macos_input_source.rs native/src/input_source_b
 LANFLY_REMOTE_TIMEOUT_MS=600000 pnpm remote-test run .tmp/remote-rebuild.sh
 pnpm remote-test cancel 任务ID
 pnpm remote-test get 任务ID
+
+# 退出测试接收端，同时取消它当前的任务
+pnpm remote-test stop
 ```
 
 `remote-input-probe.ts` 是第一份可随时更新的任务脚本，默认只读：记录原生模块权限、输入源、系统与代码版本；`--screenshot` 额外采集屏幕。它不自动启动 lanfly，不注入按键或切换输入法。后续的构建、启动、按键、鼠标测试可写进新的任务脚本再发送。

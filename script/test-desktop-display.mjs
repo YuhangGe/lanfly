@@ -1,12 +1,9 @@
 // Headless UI regression. Build first; requires Google Chrome on macOS.
-// Desktop RPCs and WebRTC are mocked; no real display or input is changed.
+// Desktop HTTP endpoints and WebRTC are mocked; no real display or input is changed.
 import { spawn } from 'node:child_process';
 import { mkdtemp } from 'node:fs/promises';
-import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-const require = createRequire(new URL('../packages/server/package.json', import.meta.url));
-const { parse, stringify } = require('superjson');
 const dir = await mkdtemp(path.join(tmpdir(), 'lanfly-chat-ui-'));
 const children = [];
 let ws;
@@ -49,14 +46,14 @@ async function start(name) {
     p.on('error', reject);
   });
 }
-async function rpc(server, name, input) {
-  const r = await fetch(server.base + '/__rpc/' + name, {
-    method: 'POST',
-    body: input === undefined ? undefined : stringify(input),
+async function localRequest(server, method, path, input) {
+  const r = await fetch(server.base + '/api/v1/local' + path, {
+    method,
+    headers: input ? { 'content-type': 'application/json' } : {},
+    body: JSON.stringify(input),
   });
-  const [error, data] = parse(await r.text());
-  if (error) throw Error(name + ': ' + error.code);
-  return data;
+  if (!r.ok) throw Error(path + ': ' + (await r.text()));
+  return r.json();
 }
 async function chrome() {
   const p = spawn(
@@ -114,8 +111,8 @@ async function chrome() {
 try {
   const a = await start('Controlled UI'),
     b = await start('Controller Peer');
-  await rpc(a, 'connectPeer', { address: '127.0.0.1:' + b.port });
-  const peer = (await rpc(b, 'appState')).self;
+  await localRequest(a, 'POST', '/peers', { address: '127.0.0.1:' + b.port });
+  const peer = (await localRequest(b, 'GET', '/state')).self;
   const session = {
     sessionId: 'minimize-test',
     role: 'controller',
@@ -138,7 +135,7 @@ try {
     source: `(()=>{const ES=window.EventSource;window.EventSource=class extends ES{addEventListener(type,fn,...rest){if(type==='reload')return;if(type==='desktop')window.emitDesktop=payload=>fn(new MessageEvent('desktop',{data:JSON.stringify(payload)}));return super.addEventListener(type,fn,...rest);}};const original=window.fetch;window.desktopCalls=[];window.requests=[];window.errors=[];window.addEventListener('error',e=>window.errors.push(String(e.error??e.message)));window.addEventListener('unhandledrejection',e=>window.errors.push(String(e.reason)));const ce=console.error;console.error=(...args)=>{window.errors.push(args.map(String));ce(...args);};window.sent=[];window.dimensionsReady=false;window.passiveSession=JSON.parse(sessionStorage.getItem('desktop-ui-passive')??'null');
  Object.defineProperties(HTMLVideoElement.prototype,{videoWidth:{get:()=>window.dimensionsReady?1440:0},videoHeight:{get:()=>window.dimensionsReady?900:0}});
  window.RTCPeerConnection=class{connectionState='new';localDescription={sdp:'mock-offer'};createDataChannel(){this.dc={readyState:'connecting',send:v=>window.sent.push(JSON.parse(v)),close(){}};return this.dc;}addTransceiver(){}async createOffer(){return {type:'offer',sdp:'mock-offer'};}async setLocalDescription(){}async setRemoteDescription(){this.connectionState='connected';this.onconnectionstatechange?.();this.dc.readyState='open';this.dc.onopen?.();this.ontrack?.({streams:[new MediaStream()],receiver:{jitterBufferTarget:null,playoutDelayHint:null}});}async addIceCandidate(){}close(){}};
-window.fetch=async(url,opts)=>{if(typeof url==='string'&&url.startsWith('/__rpc/desktop')){window.desktopCalls.push(url);if(opts?.body)window.requests.push({url,input:JSON.parse(opts.body).json});const name=url.slice('/__rpc/'.length);if(name==='desktopStop'){if(window.failDesktopStop)return new Response(JSON.stringify({json:[{code:'PEER_UNREACHABLE'},null]}),{status:200});window.passiveSession=null;sessionStorage.removeItem('desktop-ui-passive');}const data=name==='desktopState'?{sessions:window.passiveSession?[window.passiveSession]:[],resolutions:{[${JSON.stringify(peer.name)}]:'fit'}}:name==='desktopDisplay'?{supported:true,current:{width:2560,height:1600},modes:[{width:1280,height:800},{width:1440,height:900},{width:2560,height:1600}]}:name==='desktopRequest'?${JSON.stringify(session)}:name==='desktopOffer'?{sdp:'mock-answer',width:1440,height:900}:name==='desktopKeyboard'?(window.nativeKeyboard?{supported:true,active:JSON.parse(opts.body).json.active,events:(window.nativeKeys??[]).splice(0)}:{supported:false,active:false,events:[]}):name==='desktopStatus'?{supported:true,available:true,screenRecording:false,accessibility:true,inputMonitoring:!window.denyKeyboard,screens:1,display:{width:2940,height:1912,logicalWidth:1470,logicalHeight:956,scale:2}}:{};return new Response(JSON.stringify({json:[null,data]}),{status:200});}return original(url,opts);};})()`,
+window.fetch=async(url,opts)=>{if(typeof url==='string'&&url.startsWith('/api/v1/local/desktop/')){window.desktopCalls.push(url);if(opts?.body)window.requests.push({url,input:JSON.parse(opts.body)});const name=url.slice('/api/v1/local/desktop/'.length).split('/')[0];if(name==='stop'){if(window.failDesktopStop)return new Response(JSON.stringify({error:'PEER_UNREACHABLE'}),{status:502});window.passiveSession=null;sessionStorage.removeItem('desktop-ui-passive');}const data=name==='state'?{sessions:window.passiveSession?[window.passiveSession]:[],resolutions:{[${JSON.stringify(peer.name)}]:'fit'}}:name==='displays'?{supported:true,current:{width:2560,height:1600},modes:[{width:1280,height:800},{width:1440,height:900},{width:2560,height:1600}]}:name==='sessions'?${JSON.stringify(session)}:name==='offer'?{sdp:'mock-answer',width:1440,height:900}:name==='keyboard'?(window.nativeKeyboard?{supported:true,active:JSON.parse(opts.body).active,events:(window.nativeKeys??[]).splice(0)}:{supported:false,active:false,events:[]}):name==='status'?{supported:true,available:true,screenRecording:false,accessibility:true,inputMonitoring:!window.denyKeyboard,screens:1,display:{width:2940,height:1912,logicalWidth:1470,logicalHeight:956,scale:2}}:{};return new Response(JSON.stringify(data),{status:200});}return original(url,opts);};})()`,
   });
   const evaluate = async (expression) => {
     const r = await run('Runtime.evaluate', {
@@ -164,6 +161,91 @@ window.fetch=async(url,opts)=>{if(typeof url==='string'&&url.startsWith('/__rpc/
     );
     throw Error('Timed out: ' + label);
   }
+  async function clickControl(selector) {
+    const point = await evaluate(`(() => {
+      const rect = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect();
+      return {x: rect.x + rect.width / 2, y: rect.y + rect.height / 2};
+    })()`);
+    await run('Input.dispatchMouseEvent', { type: 'mouseMoved', ...point });
+    await run('Input.dispatchMouseEvent', {
+      type: 'mousePressed',
+      ...point,
+      button: 'left',
+      clickCount: 1,
+    });
+    await run('Input.dispatchMouseEvent', {
+      type: 'mouseReleased',
+      ...point,
+      button: 'left',
+      clickCount: 1,
+    });
+  }
+  async function checkCloseButton() {
+    const closeStyle = `getComputedStyle(document.querySelector('button[aria-label="关闭远程桌面"]')).backgroundColor`;
+    if ((await evaluate(closeStyle)) !== 'rgba(0, 0, 0, 0)')
+      throw Error('Close button should be unfilled at rest');
+    const closeCenter = await evaluate(`(() => {
+    const rect = document.querySelector('button[aria-label="关闭远程桌面"]').getBoundingClientRect();
+    return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
+  })()`);
+    await run('Input.dispatchMouseEvent', { type: 'mouseMoved', ...closeCenter });
+    await wait(`${closeStyle} === 'rgb(179, 62, 62)'`, 'red hover on the close button');
+  }
+  async function selectZoom(current, next) {
+    const stage = 'document.querySelector(".desktop-stage")';
+    const trigger = 'button[aria-label="缩放"]';
+    await evaluate(`${stage}.focus()`);
+    const status = await evaluate(
+      'document.querySelector(".desktop-view-status").innerText.trim()',
+    );
+    if (status !== peer.name)
+      throw Error(`Expected device name ${peer.name}, got ${JSON.stringify(status)}`);
+    const bounds = `document.querySelector('.desktop-view-toolbar').getBoundingClientRect().toJSON()`;
+    const before = await evaluate(bounds);
+    const fullscreen = await evaluate('Boolean(document.fullscreenElement)');
+    const chevronVisible = await evaluate(
+      "document.querySelector('.desktop-zoom-chevron').getBoundingClientRect().width > 0",
+    );
+    if (chevronVisible === fullscreen) throw Error('Unexpected zoom chevron visibility');
+    await clickControl(trigger);
+    await wait(
+      'document.querySelectorAll(".desktop-zoom-options [role=option]").length === 6',
+      'zoom options',
+    );
+    if (fullscreen) {
+      const after = await evaluate(bounds);
+      if (['x', 'y', 'width', 'height'].some((key) => before[key] !== after[key]))
+        throw Error('Opening zoom changed the fullscreen toolbar bounds');
+      const menu = await evaluate(
+        "document.querySelector('.desktop-zoom-options').getBoundingClientRect().toJSON()",
+      );
+      if (menu.right > before.left) throw Error('Zoom menu overlaps the toolbar');
+      await run('Input.dispatchMouseEvent', {
+        type: 'mouseMoved',
+        x: (menu.right + before.left) / 2,
+        y: menu.top + 16,
+      });
+      await wait(
+        "document.querySelector('.desktop-zoom-trigger').getAttribute('aria-expanded') === 'true'",
+        'hover path to zoom options',
+      );
+    }
+    if (
+      (await evaluate(
+        'document.querySelector(".desktop-zoom-options [aria-selected=true]").getAttribute("aria-label")',
+      )) !== current
+    )
+      throw Error('Incorrect current zoom');
+    if (!(await evaluate(`document.activeElement === ${stage}`)))
+      throw Error('Opening zoom took focus');
+    await clickControl(`[role=option][aria-label="${next}"]`);
+    await wait(
+      `document.querySelector('${trigger}').title.includes('${next}') && !document.querySelector('.desktop-zoom-options')`,
+      'new zoom selection',
+    );
+    if (!(await evaluate(`document.activeElement === ${stage}`)))
+      throw Error('Choosing zoom took focus');
+  }
   await run('Emulation.setDeviceMetricsOverride', {
     width: 1600,
     height: 1000,
@@ -172,6 +254,41 @@ window.fetch=async(url,opts)=>{if(typeof url==='string'&&url.startsWith('/__rpc/
   });
   await run('Page.navigate', { url: a.base });
   await wait(`Boolean(document.querySelector('button[aria-label="远程桌面"]'))`, 'desktop launch');
+  async function editHostName(name, self = false) {
+    await clickControl(
+      self
+        ? 'header button[aria-label="修改设备名称"]'
+        : 'button[aria-label="修改设备名称"]:not(header *)',
+    );
+    await wait("Boolean(document.querySelector('dialog[open] input'))", 'peer name editor');
+    await evaluate(`(() => {
+      const input = document.querySelector('dialog[open] input');
+      input.value = ${JSON.stringify(name)};
+      input.dispatchEvent(new Event('input', {bubbles:true}));
+      input.form.requestSubmit();
+    })()`);
+    await wait("!document.querySelector('dialog[open]')", 'saved peer name');
+  }
+  await editHostName('Studio Mac');
+  await wait(
+    "document.querySelector('.peer-row').innerText.includes('Studio Mac')",
+    'owner name in peer list',
+  );
+  await run('Page.reload');
+  await wait(
+    "document.querySelector('.peer-row')?.innerText.includes('Studio Mac') && !!document.querySelector('button[title=\"远程桌面：Studio Mac\"]')",
+    'saved name in list and conversation',
+  );
+  await editHostName(peer.name);
+  await wait(
+    `document.querySelector('.peer-row')?.innerText.includes(${JSON.stringify(peer.name)})`,
+    'original peer name restored',
+  );
+  await editHostName('Viewer Mac', true);
+  await wait(
+    "document.querySelector('header').innerText.includes('Viewer Mac')",
+    'renamed local host',
+  );
   await pause(1500);
   await evaluate(`document.querySelector('button[aria-label="远程桌面"]').click()`);
   await wait(
@@ -193,7 +310,7 @@ window.fetch=async(url,opts)=>{if(typeof url==='string'&&url.startsWith('/__rpc/
     `Boolean(document.querySelector('[role="alert"]')?.textContent.includes('主控端缺少键鼠权限'))`,
     'missing controller keyboard permission',
   );
-  if (await evaluate(`window.requests.some(e=>e.url==='/__rpc/desktopRequest')`))
+  if (await evaluate(`window.requests.some(e=>e.url==='/api/v1/local/desktop/sessions')`))
     throw Error('Sent request before permissions were granted');
   await evaluate(
     `window.denyKeyboard=false;Array.from(document.querySelectorAll('button')).find(e=>e.innerText==='开始远程桌面').click()`,
@@ -214,7 +331,7 @@ window.fetch=async(url,opts)=>{if(typeof url==='string'&&url.startsWith('/__rpc/
   if (!sent.some((e) => e.t === 'button' && e.down))
     throw Error('Late video metadata did not attach mouse input: ' + JSON.stringify(sent));
   const request = (await evaluate('window.requests')).find(
-    (e) => e.url === '/__rpc/desktopRequest',
+    (e) => e.url === '/api/v1/local/desktop/sessions',
   );
   if (
     request?.input?.resolution?.width !== 2560 ||
@@ -226,18 +343,17 @@ window.fetch=async(url,opts)=>{if(typeof url==='string'&&url.startsWith('/__rpc/
   if (await evaluate(`document.body.innerText.includes('切换远端输入法')`))
     throw Error('Input-source button still shown');
   const styles = await evaluate(
-    `(()=>{const close=document.querySelector('button[aria-label="关闭远程桌面"]'),pan=document.querySelector('button[aria-label="拖动画面"]'),zoom=document.querySelector('select[aria-label="缩放"]');return {close:getComputedStyle(close).backgroundColor,pan:getComputedStyle(pan).borderWidth,zoom:getComputedStyle(zoom).borderWidth}})()`,
+    `(()=>{const pan=document.querySelector('button[aria-label="拖动画面"]'),zoom=document.querySelector('button[aria-label="缩放"]');return {pan:getComputedStyle(pan).borderWidth,zoom:getComputedStyle(zoom).borderWidth}})()`,
   );
-  if (styles.close !== 'rgb(179, 62, 62)' || styles.pan !== '0px' || styles.zoom !== '1px')
+  if (styles.pan !== '0px' || styles.zoom !== '0px')
     throw Error('Desktop action styles: ' + JSON.stringify(styles));
+  await checkCloseButton();
   const original = await evaluate(
     `(()=>{const r=document.querySelector('video').getBoundingClientRect(),d=document.querySelector('dialog').getBoundingClientRect();return {width:r.width,dialogWidth:d.width};})()`,
   );
   if (original.dialogWidth < 1500)
     throw Error('Expanded dialog does not fill window: ' + JSON.stringify(original));
-  await evaluate(
-    `(()=>{const e=document.querySelector('select[aria-label="缩放"]');e.value='2';e.dispatchEvent(new Event('change',{bubbles:true}));})()`,
-  );
+  await selectZoom('适应窗口', '200%');
   await pause(80);
   const zoomed = await evaluate(`document.querySelector('video').getBoundingClientRect().width`);
   if (Math.abs(zoomed - original.width * 2) > 2)
@@ -247,7 +363,7 @@ window.fetch=async(url,opts)=>{if(typeof url==='string'&&url.startsWith('/__rpc/
           original,
           zoomed,
           state: await evaluate(
-            `({stage:document.querySelector('[aria-label="远程桌面画面"]').getBoundingClientRect().toJSON(),style:document.querySelector('video').getAttribute('style'),zoom:document.querySelector('select[aria-label="缩放"]').value})`,
+            `({stage:document.querySelector('[aria-label="远程桌面画面"]').getBoundingClientRect().toJSON(),style:document.querySelector('video').getAttribute('style'),zoom:document.querySelector('button[aria-label="缩放"]').title})`,
           ),
         }),
     );
@@ -275,7 +391,7 @@ window.fetch=async(url,opts)=>{if(typeof url==='string'&&url.startsWith('/__rpc/
   );
   await pause(80);
   const full = await evaluate(
-    `({active:!!document.fullscreenElement,toolbar:!!document.fullscreenElement.querySelector('select[aria-label="缩放"]'),width:document.querySelector('[aria-label="远程桌面画面"]').clientWidth})`,
+    `({active:!!document.fullscreenElement,toolbar:!!document.fullscreenElement.querySelector('button[aria-label="缩放"]'),width:document.querySelector('[aria-label="远程桌面画面"]').clientWidth})`,
   );
   if (!full.active || !full.toolbar || full.width < 1500)
     throw Error('Fullscreen layout failed: ' + JSON.stringify(full));
@@ -304,15 +420,34 @@ window.fetch=async(url,opts)=>{if(typeof url==='string'&&url.startsWith('/__rpc/
     ))
   )
     throw Error('Collapsed fullscreen toolbar did not show its hint');
+  const hintSquare = await evaluate(`(() => {
+    const hint = document.querySelector('.desktop-tools-hint');
+    const bounds = hint.getBoundingClientRect();
+    return bounds.width === bounds.height && parseFloat(getComputedStyle(hint).borderRadius) > 0;
+  })()`);
+  if (!hintSquare) throw Error('Fullscreen hint must be a rounded square');
+  for (const point of [
+    { x: rightEdge, y: 550 },
+    { x: rightEdge - 220, y: 20 },
+  ]) {
+    await run('Input.dispatchMouseEvent', { type: 'mouseMoved', ...point });
+    await pause(180);
+    if (
+      (await evaluate(
+        "getComputedStyle(document.querySelector('.desktop-view-toolbar')).visibility",
+      )) !== 'hidden'
+    )
+      throw Error('Toolbar opened outside the upper-right corner');
+  }
   await evaluate('window.sent=[]');
-  await run('Input.dispatchMouseEvent', { type: 'mouseMoved', x: rightEdge, y: 380 });
+  await run('Input.dispatchMouseEvent', { type: 'mouseMoved', x: rightEdge - 110, y: 310 });
   await pause(200);
   if (
     (await evaluate(
       `getComputedStyle(document.querySelector('.desktop-view-toolbar')).visibility`,
     )) !== 'visible'
   )
-    throw Error('Approaching the right edge did not reveal toolbar');
+    throw Error('Entering the upper-right corner did not reveal the toolbar');
   await evaluate('window.sent=[]');
   const toolbar = await evaluate(
     `(()=>{const r=document.querySelector('.desktop-view-toolbar').getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2};})()`,
@@ -325,10 +460,21 @@ window.fetch=async(url,opts)=>{if(typeof url==='string'&&url.startsWith('/__rpc/
     ))
   )
     throw Error('Fullscreen toolbar is not vertical in the upper-right corner');
+  const compact = await evaluate(`(() => {
+    const name = document.querySelector('.desktop-view-status strong');
+    const first = document.querySelector('.desktop-view-actions button').getBoundingClientRect();
+    const panel = document.querySelector('.desktop-view-toolbar').getBoundingClientRect();
+    const text = name.getBoundingClientRect();
+    const dot = name.previousElementSibling.getBoundingClientRect();
+    const style = getComputedStyle(name);
+    return style.writingMode === 'vertical-rl' && style.textOrientation === 'mixed' &&
+      dot.width === 4 && Math.abs(dot.top - first.top - 8) <= 1 && text.top > dot.bottom &&
+      text.left >= first.right && panel.width < 90 && panel.height === 214;
+  })()`);
+  if (!compact) throw Error('Unexpected hostname placement in the fullscreen toolbar');
+  await checkCloseButton();
   await run('Input.dispatchMouseEvent', { type: 'mouseMoved', x: toolbar.x, y: toolbar.y });
-  await evaluate(
-    `(()=>{const e=document.fullscreenElement.querySelector('select[aria-label="缩放"]');e.focus();e.value='1.5';e.dispatchEvent(new Event('change',{bubbles:true}));})()`,
-  );
+  await selectZoom('200%', '150%');
   if ((await evaluate('window.sent')).some((e) => e.t === 'button' || e.t === 'move'))
     throw Error('Fullscreen toolbar forwarded mouse events');
   const panButton = 'button[aria-label="拖动画面"]';
@@ -369,7 +515,7 @@ window.fetch=async(url,opts)=>{if(typeof url==='string'&&url.startsWith('/__rpc/
     )) !== 'hidden'
   )
     throw Error('Toolbar stayed open after changing zoom and leaving');
-  await run('Input.dispatchMouseEvent', { type: 'mouseMoved', x: rightEdge, y: 380 });
+  await run('Input.dispatchMouseEvent', { type: 'mouseMoved', x: rightEdge - 110, y: 310 });
   await pause(180);
   await evaluate(
     `document.fullscreenElement.querySelector('button[aria-label="退出全屏"]').click()`,
@@ -389,7 +535,7 @@ window.fetch=async(url,opts)=>{if(typeof url==='string'&&url.startsWith('/__rpc/
   );
   if (!(await evaluate(`Boolean(document.querySelector('dialog[open]'))`)))
     throw Error('Escape closed the desktop dialog');
-  if ((await evaluate('window.requests')).some((r) => r.url === '/__rpc/desktopStop'))
+  if ((await evaluate('window.requests')).some((r) => r.url === '/api/v1/local/desktop/stop'))
     throw Error('Escape stopped the desktop session');
   if ((await evaluate('window.sent')).some((e) => e.t === 'key' && e.key === 53))
     throw Error('Fullscreen Escape leaked to the remote');
@@ -420,7 +566,7 @@ window.fetch=async(url,opts)=>{if(typeof url==='string'&&url.startsWith('/__rpc/
     `window.failDesktopStop=true;document.querySelector('button[aria-label="停止远程桌面"]').click()`,
   );
   await wait(
-    `window.requests.filter(r=>r.url==='/__rpc/desktopStop').length===2 && !document.querySelector('button[aria-label="停止远程桌面"]').disabled`,
+    `window.requests.filter(r=>r.url==='/api/v1/local/desktop/stop').length===2 && !document.querySelector('button[aria-label="停止远程桌面"]').disabled`,
     'stop failure allows retry',
   );
   await evaluate(
@@ -431,7 +577,7 @@ window.fetch=async(url,opts)=>{if(typeof url==='string'&&url.startsWith('/__rpc/
     'stop restores desktop entry',
   );
   const stopCalls = (await evaluate('window.requests')).filter(
-    (r) => r.url === '/__rpc/desktopStop',
+    (r) => r.url === '/api/v1/local/desktop/stop',
   );
   if (stopCalls.length !== 3 || stopCalls.some((r) => r.input.reason !== 'USER_STOPPED'))
     throw Error('Unexpected stop requests: ' + JSON.stringify(stopCalls));
@@ -454,8 +600,30 @@ window.fetch=async(url,opts)=>{if(typeof url==='string'&&url.startsWith('/__rpc/
     `!document.querySelector('button[aria-label="停止远程桌面"]')`,
     'remote end clears stop entry',
   );
+  const controller = { ...session, phase: 'connected' };
+  const hasIndicator =
+    "Boolean(document.querySelector('button[aria-label=远程桌面] .desktop-control-indicator'))";
+  await evaluate(
+    `window.emitDesktop({type:'accepted',session:${JSON.stringify({ ...controller, peerId: 'other-device' })}})`,
+  );
+  if (await evaluate(hasIndicator)) throw Error('Controller indicator appeared on the wrong peer');
+  await evaluate(`window.emitDesktop({type:'accepted',session:${JSON.stringify(controller)}})`);
+  await wait(hasIndicator, 'controller indicator on the active peer');
+  await evaluate(
+    `sessionStorage.setItem('desktop-ui-passive',${JSON.stringify(JSON.stringify(controller))})`,
+  );
+  await run('Page.reload');
+  await wait(hasIndicator, 'restore controller indicator from desktop state');
+  await wait(
+    "getComputedStyle(document.querySelector('.desktop-control-indicator')).animationName === 'lanfly-pulse'",
+    'controller pulse',
+  );
+  await evaluate(
+    `window.passiveSession=null;sessionStorage.removeItem('desktop-ui-passive');window.emitDesktop({type:'ended',sessionId:${JSON.stringify(controller.sessionId)}})`,
+  );
+  await wait('!' + hasIndicator, 'clear controller indicator when the session ends');
   console.log(
-    'PASS: red X, borderless pan, bordered zoom, passive accept/resume without dialogs, stop/retry/end',
+    'PASS: red X, borderless pan, focus-preserving icon zoom, passive accept/resume without dialogs, stop/retry/end',
   );
   await evaluate(
     `window.nativeKeyboard=true;window.nativeKeys=[];window.dimensionsReady=true;document.querySelector('button[aria-label="远程桌面"]').click()`,
@@ -476,7 +644,7 @@ window.fetch=async(url,opts)=>{if(typeof url==='string'&&url.startsWith('/__rpc/
     `document.querySelector('video').dispatchEvent(new Event('loadedmetadata'));document.querySelector('[aria-label="远程桌面画面"]').focus()`,
   );
   await wait(
-    `window.requests.some(r=>r.url==='/__rpc/desktopKeyboard'&&r.input.active)`,
+    `window.requests.some(r=>r.url==='/api/v1/local/desktop/keyboard'&&r.input.active)`,
     'native keyboard focused',
   );
   await evaluate(
@@ -498,7 +666,7 @@ window.fetch=async(url,opts)=>{if(typeof url==='string'&&url.startsWith('/__rpc/
   );
   if (
     !(await evaluate(`Boolean(document.querySelector('dialog[open]'))`)) ||
-    (await evaluate('window.requests')).some((r) => r.url === '/__rpc/desktopStop')
+    (await evaluate('window.requests')).some((r) => r.url === '/api/v1/local/desktop/stop')
   )
     throw Error('Native Escape closed or stopped the session');
   await evaluate(`document.querySelector('button[aria-label="关闭远程桌面"]').click()`);

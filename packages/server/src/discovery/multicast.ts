@@ -64,6 +64,10 @@ export class MulticastDiscovery {
     }
   }
 
+  announce(): void {
+    this.#send('announce');
+  }
+
   stop(): void {
     if (this.#timer) clearInterval(this.#timer);
     this.#timer = undefined;

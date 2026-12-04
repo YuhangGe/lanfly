@@ -1,4 +1,3 @@
-export const LOCAL_RPC_PREFIX = '/__rpc/';
 export const SSE_PATH = '/events';
 export const LOCAL_UPLOAD_PREFIX = '/api/v1/local/upload/';
 export const PEER_API_PREFIX = '/api/v1/peer/';

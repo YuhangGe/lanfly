@@ -38,14 +38,14 @@ Requirements: Node.js 22 or later; both devices on the same LAN. Keyboard/mouse 
 
 ### Common options
 
-| Option           | Description                                                    |
-| ---------------- | -------------------------------------------------------------- |
-| `--name <name>`  | Device name shown to others; defaults to the hostname          |
-| `--port <port>`  | Local port, default `8087`; automatically increments if in use |
-| `--out <dir>`    | Directory for received files; defaults to the system Downloads |
-| `--no-open`      | Do not open the browser automatically                          |
-| `--no-discovery` | Disable multicast discovery; you can still add an IP manually  |
-| `--verbose`      | Print debug logs                                               |
+| Option           | Description                                                                                   |
+| ---------------- | --------------------------------------------------------------------------------------------- |
+| `--name <name>`  | Set and save the device name. Uses the saved name on later runs, or the hostname on first use |
+| `--port <port>`  | Local port, default `8087`; automatically increments if in use                                |
+| `--out <dir>`    | Directory for received files; defaults to the system Downloads                                |
+| `--no-open`      | Do not open the browser automatically                                                         |
+| `--no-discovery` | Disable multicast discovery; you can still add an IP manually                                 |
+| `--verbose`      | Print debug logs                                                                              |
 
 ```sh
 npx lanfly --name "Living Room Mac"
